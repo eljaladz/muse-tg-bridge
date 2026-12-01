@@ -49,7 +49,7 @@ python3 scripts/queue.py read
     "update_ids": [101, 102],
     "bodies": [{"update_id": 101, "message": {"text": "look at this"}},
                {"update_id": 102, "message": {"photo": []}}],
-    "placeholder_message_id": null,
+   "placeholder_message_id": 12345,
     "history": [{"role": "user", "text": "..."}]}
    ```
 
@@ -61,20 +61,21 @@ python3 scripts/queue.py read
    message is followed within 30 seconds by a photo or document with no
    caption. Ack the whole task's `update_ids` in one call (step 6).
 
-   `placeholder_message_id` is the status bubble id when one exists:
-   rows queued before the arrival bubble was removed may still carry
-   one — edit it in place as you work (step 4) instead of sending a new
-   bubble. It is null for callback presses and for ordinary message
-   rows; reply fresh then.
+   `placeholder_message_id` is the arrival bubble ("⏳ Queued for
+   Muse...") the handler sent; its id is on the task. Edit it in place
+   as you work (step 4): into a step log for multi-step work, or
+   directly into the final reply for a plain answer. It is null when
+   the bubble send failed and for callback presses; send fresh then.
 
    Slash commands are handled inside `read` and never reach you, so
    they cost no model tokens. `/new` and `/reset` clear the chat's
    transcript and reply `Session reset. Context cleared.`; `/status`
    replies with `mode:`, `queue:`, `flood:`, and `transcript:` lines;
-   `/help` lists the commands. Those updates are already acked and
-   counted in `handled`, so `handled` is work already done, not work to
-   do. Updates from any chat other than the owner are counted in
-   `skipped`.
+   `/help` lists the commands. The confirmation edits that command's
+   arrival bubble, so no "Queued" bubble is left behind. Those updates
+   are already acked and counted in `handled`, so `handled` is work
+   already done, not work to do. Updates from any chat other than the
+   owner are counted in `skipped`.
 
 3. If `ok` is false, do nothing and stay silent. The failure counter
    in `state/poll-state.json` handles the switch to `getUpdates` after
@@ -120,21 +121,11 @@ TYPING_PID=$!
      ends without a reply (an error, or a task you cannot answer),
      kill the loop and release the task so the next run retries it.
 
-   - A status bubble is only for work that needs tool calls or several
-     steps. A plain reply needs none: send it fresh in step 5 and skip
-     this bullet. When the reply does need several steps, send the
-     bubble first, then edit it at milestones into a running step log —
-     one line per real step — so the tool calls are visible in the chat
-     (this is the hermes-agent `accumulate` pattern: one bubble, edited
-     in place). If the task carries a `placeholder_message_id`, edit
-     that bubble instead of sending a new one:
+   - Use the arrival bubble. The handler already sent "⏳ Queued for
+     Muse..." on arrival and its id is the task's
+     `placeholder_message_id`, so you do not send a new bubble:
 
 ```bash
-python3 scripts/telegram.py send <chat_id> "Processing..."
-python3 scripts/telegram.py edit <chat_id> <message_id> "Working on it:
-
-web_search: core.telegram.org/bots/api
-run: python3 scripts/telegram.py --help"
 python3 scripts/telegram.py edit <chat_id> <message_id> "Working on it:
 
 web_search: core.telegram.org/bots/api
@@ -143,17 +134,26 @@ edit: docs/cron-task.md
 done"
 ```
 
-     The bubble is the activity log, not the answer: it stays as its
-     own message, and the answer arrives as a second, fresh message in
-     step 5. Step lines use the form `<verb>: <detail>` —
-     `web_search: <url>`, `run: <command>`, `edit: <file>`,
-     `read: <file>` — and the log ends with `done` when the work is
-     finished. `send` prints the sent message, including its
-     `message_id` — keep it, it is the bubble you edit. Keep it to a
-     few edits, one per real step (research, reading a file,
-     composing). All bubble text is English, plain text with unicode
-     symbols only — no emoji. Never edit the bubble to text identical
-     to what it already says — Telegram rejects a no-op edit.
+     Three cases:
+
+     - **Several steps.** Edit the arrival bubble at milestones into a
+       running step log — one line per real step. It stays as the
+       activity log, and the answer is sent fresh in step 5.
+     - **Plain answer.** Edit the arrival bubble into the final reply
+       in step 5 and send nothing else: one message for the whole turn.
+     - **`placeholder_message_id` is null** (the bubble send failed, or
+       a callback press). Send a fresh "Processing..." bubble only when
+       the work needs several steps; a plain answer is just sent in
+       step 5.
+
+     Step lines use the form `<verb>: <detail>` — `web_search: <url>`,
+     `run: <command>`, `edit: <file>`, `read: <file>` — and the log
+     ends with `done` when the work is finished. Keep it to a few
+     edits, one per real step (research, reading a file, composing).
+     All bubble text is English, plain text with unicode symbols
+     only — no emoji except the leading ⏳ in the handler's arrival
+     bubble. Never edit the bubble to text identical to what it already
+     says — Telegram rejects a no-op edit.
 
    - If the task has text, answer it in your own voice, text only,
      concise and helpful. If it has several bodies, answer them as one
@@ -180,14 +180,31 @@ done"
      already acknowledged by the handler, so reply in the chat with
      what the button asked for.
 
-5. Deliver the reply. The answer is always a fresh message — the
-   step-log bubble from step 4 stays as its own message and is never
-   edited into the reply:
+5. Deliver the reply. A plain answer that fits one Telegram message
+   (up to 4000 characters) is the arrival bubble edited into the reply
+   — one message for the turn:
+
+```bash
+python3 scripts/telegram.py edit <chat_id> <message_id> <text>
+```
+
+   When the work needed several steps, the bubble is already the step
+   log and stays as its own message — deliver the answer fresh:
 
 ```bash
 python3 scripts/telegram.py send <chat_id> <text>
 ```
 
+   A plain answer longer than 4000 characters cannot be edited into the
+   bubble without hitting the same limit, so delete the bubble and send
+   it fresh (chunked, or as a document):
+
+```bash
+python3 scripts/telegram.py delete <chat_id> <message_id>
+python3 scripts/telegram.py send <chat_id> <text>
+```
+
+   With `placeholder_message_id` null, always send fresh.
    `send` picks the delivery form by length: up to 4000 characters go
    as one message; 4001–32768 characters are split paragraph-aware
    into chunks of at most 4000, each suffixed ` (i/N)`; above 32768
@@ -211,10 +228,12 @@ python3 scripts/telegram.py send <chat_id> <text>
    buttons). See `docs/rich-messages.md`. Escape user text before
    wrapping it in HTML tags.
 
-   Nothing is ever pinned, so there is no unpin step. If a stale
-   bubble from a failed run is still sitting in the chat, delete it
-   with `python3 scripts/telegram.py delete <chat_id>
-   <message_id>`.
+   Nothing is ever pinned, so there is no unpin step. Coalesced
+   siblings are already deleted inside `read`, and a queued command's
+   confirmation already edited its own bubble, so the only bubble left
+   to clean up by hand is the task's own `placeholder_message_id` when
+   the task was released or otherwise went unanswered:
+   `python3 scripts/telegram.py delete <chat_id> <message_id>`.
 
 6. Record the assistant turn, then ack the task:
 

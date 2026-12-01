@@ -6,9 +6,9 @@ The bridge has exactly two parts, and no third system.
 
 1. **Telegram Serverless (the front door).** JavaScript handlers run on
    Telegram's platform. They answer every update reactively: gate the
-   sender, send a typing pulse, write the update into the platform
-   database, return. They never wait for Muse and never hold state
-   between calls.
+   sender, send a typing pulse and an instant "⏳ Queued for Muse..."
+   bubble, write the update into the platform database, return. They
+   never wait for Muse and never hold state between calls.
 2. **The poller (your machine).** A scheduled agent task runs once a
    minute. It claims the queue through `tgcloud run` (a lease, below),
    answers through the Bot API as a fresh message — preceded, when the
@@ -113,6 +113,29 @@ document upload — is refused locally with a log line instead of
 hammering Telegram. The refusal is transient by design: the run
 releases the task and a later run delivers it.
 
+## Arrival: the instant bubble
+
+The handler sends the placeholder bubble ("⏳ Queued for Muse...") on
+arrival, in well under a second, and stores its message id in the queue
+row as `placeholder_message_id`. That bubble closes the quiet poll gap:
+without it the user would see one ~5 s typing pulse and then silence
+until the next poller tick. It is a plain Bot API `sendMessage` from
+the handler — no daemon, no tunnel, no background watcher on the VM.
+
+The bubble is best-effort. If the send fails, the handler still queues
+the update with a NULL placeholder and the poller replies as a fresh
+message. When the id exists the poller reuses the bubble instead of
+sending a second one: it edits it in place into a step log while
+multi-step work runs, or straight into the final reply when the answer
+is plain. See `cron-task.md` steps 4 and 5.
+
+No bubble is ever left orphaned. A queued command's confirmation edits
+its arrival bubble (falling back to a fresh message when the edit
+fails); a coalesced burst keeps the first bubble as the task's and
+deletes the siblings; a redelivered update whose `update_id` was
+already queued deletes the second bubble; and a failed queue write
+deletes the bubble before the error notice.
+
 ## The typing problem, stated honestly
 
 The desired experience is a typing indicator that stays on from the
@@ -125,27 +148,27 @@ no long-lived process and a one-minute poll floor, so it covers the
 same ground in two halves:
 
 - **Before the poller run starts** (up to a minute after the message
-  arrives), no process is running, so nothing can pulse typing. The
-  handler therefore sends one typing pulse (~5 s, free) on arrival and
-  nothing else: a status bubble is only worth showing when the reply
-  needs tool calls or several steps, and the handler cannot know that
-  yet. A plain reply arrives as one fresh message, with no bubble
-  before it. The poll gap is quiet by design.
+  arrives), nothing runs on the VM — but the handler has already sent
+  the typing pulse *and* the instant "⏳ Queued for Muse..." bubble, so
+  the user sees feedback within a second and the chat is never silent.
+  That is the whole point of the arrival bubble above.
 - **While the poller run works** (the agent is thinking and using
   tools), the run itself is a live session, so it keeps typing alive
   the hermes-agent way: a background loop re-sends `sendChatAction`
   every 2 seconds (`scripts/telegram.py typing-loop <chat_id>`) until
   the reply is delivered, then stops itself after `--max-duration`
   (120 seconds by default) if it is still running. When the work needs
-  tool calls or several
-  steps, the run also sends one status bubble ("Processing...") and
-  edits it at milestones into a running step log — one line per real
-  step (`web_search: <url>`, `run: <command>`, `edit: <file>`, ending
-  with `done`) — so the tool calls are visible in the chat. The bubble
-  stays as its own message: it is the activity log, not the answer.
-  The answer is a second, fresh message. See `docs/cron-task.md`
-  step 4. Nothing is ever pinned: Hermes never pins, and pinning
-  would cost an extra unpin call for nothing.
+  tool calls or several steps, the run edits the arrival bubble at
+  milestones into a running step log — one line per real step
+  (`web_search: <url>`, `run: <command>`, `edit: <file>`, ending with
+  `done`) — so the tool calls are visible in the chat. The bubble then
+  stays as its own message: it is the activity log, and the answer
+  arrives as a second, fresh message. When the answer is plain and fits
+  one message, the run edits the bubble into the reply itself, so a
+  simple turn is one message; a longer answer is sent fresh (chunked or
+  as a document) and the bubble is deleted. See `docs/cron-task.md`
+  step 4. Nothing is ever pinned: Hermes never pins, and pinning would
+  cost an extra unpin call.
 
 One more detail Hermes gets right and this bridge copies: the typing
 loop is killed *and then the run waits about 5 seconds* before the
@@ -156,10 +179,11 @@ already arrived. The 5-second settle lets the last pulse expire first.
 The bubble edits happen while the loop is still running, so they are
 not affected by the settle.
 
-So the signal is alive twice: one pulse on arrival (the handler),
-then a continuous typing loop while the agent works (the poller), plus
-a "Processing..." bubble only when the work needs several steps. The
-only quiet stretch left is inside the poll gap, where nothing runs.
+So the signal is alive from arrival: an instant bubble plus one typing
+pulse from the handler, a continuous typing loop while the agent works
+(the poller), and the bubble edited in place — into a step log for
+multi-step work, or into the final reply for a plain one. Nothing is
+silent, and no daemon runs between ticks.
 
 The hard limits behind this: Telegram's `sendChatAction` typing lasts
 about 5 seconds, Serverless handlers return in under a second and
@@ -190,8 +214,10 @@ mutually exclusive; `getUpdates` returns a 409 while a webhook is set.
 Recovery is the mirror image: once a `run` call succeeds again, the
 poller re-syncs the platform webhook (the platform derives it from the
 deployed handlers) and resumes reading the queue. Updates received
-during the fallback are answered the same way: a step-log bubble when
-they have one, and the answer as a fresh message.
+during the fallback are answered the same way — but with no arrival
+bubble (`getUpdates` rows have no `placeholder_message_id`), so the run
+sends a fresh status bubble only for multi-step work, and the answer
+as a fresh message.
 
 ## Data flow, one message
 
@@ -200,19 +226,23 @@ they have one, and the answer as a fresh message.
 2. Platform delivers it to handlers/message.js (webhook owned by the
    platform; you never set it by hand).
 3. Handler reads settings from the config table, gates the sender.
-4. Handler sends sendChatAction typing (best-effort, ~5 s) and
-   inserts the update into `updates` (INSERT OR IGNORE) as
-   status='pending', claimed_at=0. It sends no status bubble:
-   `placeholder_message_id` is NULL.
+4. Handler sends sendChatAction typing (best-effort, ~5 s) and an
+   instant placeholder bubble, then inserts the update into `updates`
+   (INSERT OR IGNORE) as status='pending', claimed_at=0, with the
+   bubble's message id as `placeholder_message_id` (NULL if that send
+   failed).
 5. Poller (next minute) `read`-claims the pending row: one UPDATE sets
    it processing with claimed_at=now and returns it, together with the
    task's update_ids and the last 15 transcript records as `history`.
 6. Poller starts the typing loop, records the user turn in the
-   transcript, and — when the reply needs tool calls or several steps
-   — sends a "Processing..." bubble and edits it at milestones into a
-   step log. It kills the loop, waits ~5 s for the last pulse to
-   expire, then sends the answer (chunked, or as a document when
-   long). A plain reply is a fresh message with no bubble.
+   transcript, and edits the arrival bubble — at milestones into a step
+   log when the reply needs tool calls or several steps, or into the
+   final reply itself for a plain answer that fits one message. It
+   kills the loop, waits ~5 s for the last pulse to expire, then
+   delivers: the step-log bubble stays and the answer is a fresh
+   message; a plain answer is the edited bubble. A plain answer over
+   4000 characters is sent fresh (chunked or as a document) and the
+   bubble deleted.
 7. Poller records the assistant turn, then acks the task's update_ids:
    the rows are deleted. A run that died instead is reclaimed after
    the 300-second lease.

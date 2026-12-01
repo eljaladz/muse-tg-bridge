@@ -14,7 +14,7 @@ difference.
 | Limit | What it means in practice |
 | --- | --- |
 | 1-minute poll floor | A reply takes ~1-2.5 minutes. The scheduler never ticks faster than once a minute, and no process runs between ticks. Hermes long-polls and answers in under a second. Nothing in Hermes reduces this floor; its speed comes from being always on. |
-| Quiet poll gap | Between arrival and the next poller run, nothing runs. The handler sends one ~5 s typing pulse on arrival and then silence. Hermes shows typing for the whole turn. |
+| Quiet poll gap | Between arrival and the next poller run, the handler has already sent the instant "⏳ Queued for Muse..." bubble and one ~5 s typing pulse, so the chat is never silent. Hermes shows typing for the whole turn before any answer. |
 | No streaming | Hermes streams tokens live: native `sendMessageDraft` in DMs (Bot API 9.5) or progressive `editMessageText` on a placeholder. The poller answers once, in full. The step-log bubble is the closest fit: edited at milestones, not per token. Draft streaming needs a live process holding the turn open; the poller turn happens in a separate scheduled task, so there are no live deltas to stream. |
 | Thin conversation memory | Each poller run is a fresh agent session, but `scripts/transcript.py` now keeps the last 100 turns per chat at `state/transcripts/<chat_id>.jsonl`, and the poller reads the last 15 as context. That is a short rolling window, not Hermes's per-topic SQLite sessions with FTS5 search and a curated memory (`MEMORY.md` 2,200 chars + `USER.md` 1,375 chars frozen into the system prompt). The bridge keeps the raw transcript only, capped at 100 turns, so older context falls off. |
 | No real-time approvals | Hermes asks before dangerous commands with inline-keyboard buttons (`ea:` exec-approval, `cl:` clarify) and answers the callback within seconds. This bridge queues `callback_query` rows like any other update, so a button press is answered at the next minute tick at the earliest. Telegram expects a callback answer within ~15 s; the poller cannot meet that. |
@@ -29,6 +29,7 @@ difference.
 | Bounded transcript | The per-chat transcript keeps the last 100 turns; the poller reads the last 15. Older context is gone. `/new` and `/reset` clear the file. |
 | Document fallback loses formatting | Replies above 32768 chars or 8 chunks go out as a `.md` document with a caption capped at 1024 chars. The text stays Markdown, but it arrives as a file, not as a formatted Telegram message. |
 | Cooldown blocks all outbound calls | While a Telegram 429 cooldown is active, every outbound call (message, edit, typing pulse, document upload) is refused locally. The run must release the task and let a later run deliver it; nothing queues itself for retry. |
+| Placeholder bubble is best-effort | The arrival bubble is one extra Telegram call from the handler; if that call fails the update is still queued with a null placeholder, and if the poller never runs the bubble sits at "⏳ Queued for Muse..." until a later run edits it. It is a status message, not a delivery guarantee. Coalesced bursts keep one bubble and delete the siblings; a redelivered update deletes its duplicate bubble. |
 
 ## Already at parity with Hermes
 
@@ -45,6 +46,7 @@ These Hermes behaviours are already adopted, and work the same way:
 - Per-topic sessions (one session per chat) and a home channel (the owner's DM).
 - Per-chat transcript: the last 100 turns at `state/transcripts/<chat_id>.jsonl`, read back as context (last 15).
 - Queued command interception: `/new`, `/reset`, `/status`, `/help` are answered by `queue.py read` before the model sees anything.
+- Instant arrival bubble: the handler sends "⏳ Queued for Muse..." in under a second and stores its id; the poller edits that bubble in place (step log, or the final reply).
 
 ## Adoptable next (fits the constraints)
 

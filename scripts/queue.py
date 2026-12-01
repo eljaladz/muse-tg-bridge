@@ -220,8 +220,13 @@ def _coalesce(rows):
                 and _joins(msg, last_msg)):
             current["update_ids"].append(row["update_id"])
             current["bodies"].append(body)
+            placeholder = row.get("placeholder_message_id")
             if current["placeholder_message_id"] is None:
-                current["placeholder_message_id"] = row.get("placeholder_message_id")
+                current["placeholder_message_id"] = placeholder
+            elif placeholder and placeholder != current["placeholder_message_id"]:
+                # one task answers once; sibling arrival bubbles would
+                # otherwise sit at "Queued" forever
+                _discard_bubble(chat_id, placeholder)
         else:
             current = {
                 "chat_id": chat_id,
@@ -264,29 +269,53 @@ def _status_text(state, app_id, chat_id):
     ])
 
 
-def _run_command(state, app_id, chat_id, cmd):
+def _discard_bubble(chat_id, message_id):
+    """Best-effort delete of an extra arrival bubble for a coalesced task."""
+    if not message_id:
+        return
+    try:
+        telegram.delete_message(chat_id, message_id)
+    except Exception as e:  # noqa: BLE001 - cleanup is best-effort
+        print(json.dumps({"error": "bubble delete failed",
+                          "message_id": message_id, "detail": str(e)[:200]}),
+              file=sys.stderr)
+
+
+def _reply_in_bubble(row, chat_id, text):
+    """Answer a command in its arrival bubble; send fresh if that fails."""
+    message_id = row.get("placeholder_message_id")
+    if message_id:
+        try:
+            telegram.edit_message_text(chat_id, message_id, text)
+            return
+        except Exception:
+            pass
+    telegram.send_message(chat_id, text)
+
+
+def _run_command(state, app_id, chat_id, cmd, row):
     if cmd in ("new", "reset"):
         transcript.clear_history(chat_id)
-        telegram.send_message(chat_id, "Session reset. Context cleared.")
+        _reply_in_bubble(row, chat_id, "Session reset. Context cleared.")
     elif cmd == "status":
-        telegram.send_message(chat_id, _status_text(state, app_id, chat_id))
+        _reply_in_bubble(row, chat_id, _status_text(state, app_id, chat_id))
     else:  # help
-        telegram.send_message(chat_id, HELP_TEXT)
+        _reply_in_bubble(row, chat_id, HELP_TEXT)
 
 
-def _handle_commands(state, app_id, rows):
+def _handle_commands(state, app_id, rows, owner_id):
     """Run slash commands; return (remaining rows, acked command count)."""
     remaining, handled = [], 0
     for row in rows:
         body = row["body"]
         chat_id = _chat_id_of(body)
         cmd = (_command_of(_message_of(body).get("text"))
-               if chat_id == state.get("owner_chat_id") else None)
+               if chat_id == owner_id else None)
         if cmd is None:
             remaining.append(row)
             continue
         try:
-            _run_command(state, app_id, chat_id, cmd)
+            _run_command(state, app_id, chat_id, cmd, row)
             _ack(state, app_id, [row["update_id"]],
                  defer_getupdates=(state["mode"] != "serverless"))
             handled += 1
@@ -299,16 +328,23 @@ def _handle_commands(state, app_id, rows):
 def _serverless_read(state, app_id):
     rows = []
     for r in _run(app_id, {"op": "read"}).get("rows", []):
-        # placeholder_message_id is the status bubble the handler sent
-        # on arrival: edit it in place into a step log as work progresses
-        # (see docs/cron-task.md). NULL for callback presses and rows
-        # queued before the bubble; reply fresh then.
+        # placeholder_message_id is the arrival bubble the handler sent:
+        # edit it in place into a step log or the reply (see
+        # docs/cron-task.md). NULL when the bubble send failed or for
+        # callback presses; reply fresh then.
         rows.append({"update_id": r["update_id"], "body": json.loads(r["body"]),
                      "placeholder_message_id": r.get("placeholder_message_id")})
     owner_id = _owner_chat_id(app_id, state)
     kept, skipped = _apply_owner_filter(rows, owner_id)
+    # Rejected rows must not stay claimed: they would be re-read and
+    # re-skipped every lease period, and the lowest ids would permanently
+    # fill the read window. Delete them, but only when the owner was
+    # actually resolved — a transient settings failure must not wipe the
+    # queue.
+    if owner_id is not None and skipped:
+        _ack(state, app_id, [r["update_id"] for r in skipped])
     fresh, _dups = _dedup_replied(state, app_id, kept)
-    remaining, handled = _handle_commands(state, app_id, fresh)
+    remaining, handled = _handle_commands(state, app_id, fresh, owner_id)
     tasks = _coalesce(remaining)
     state["failures"] = 0
     _save_state(state)
@@ -323,7 +359,7 @@ def _getupdates_read(state):
              "placeholder_message_id": None} for u in updates]
     owner_id = _owner_chat_id(None, state)
     kept, skipped = _apply_owner_filter(rows, owner_id)
-    remaining, handled = _handle_commands(state, None, kept)
+    remaining, handled = _handle_commands(state, None, kept, owner_id)
     tasks = _coalesce(remaining)
     # An offset confirms everything at or below it, so it can only move
     # once no task is left for the agent: with work pending, the agent's

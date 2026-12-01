@@ -11,28 +11,31 @@ poller on your machine reads the queue once a minute and answers.
 
 ```
 You ──Telegram──> Serverless handler ──writes──> platform DB (queue)
-                                        │
+   │                    └─ sends "⏳ Queued for Muse..." in under 1 s
+   │                       and stores that bubble's id on the row
 Muse poller (your machine, every 1 min) │
    ├─ reads the queue through `tgcloud run`
    ├─ answers as Muse through the Bot API
-   ├─ sends "Processing..." only when the reply needs several steps
-   ├─ edits that bubble into a step log (the answer is a fresh message)
+   ├─ edits the arrival bubble: a step log for multi-step work (the
+   │  answer is then a fresh message), or the reply itself when plain
    └─ acks (deletes) the answered rows
 
 Fallback: if the serverless path is unreachable, the poller switches to
 plain `getUpdates` polling, and switches back when the platform recovers.
 ```
 
-What you see in Telegram: a typing pulse the moment your message arrives.
-Once the poller run starts, up to a minute later, the typing indicator
-stays on continuously (a background loop re-sends it every 2 seconds,
-the way the hermes-agent gateway does). If the reply needs tool calls
-or several steps, the run also sends one "Processing..." bubble and
-edits it at milestones into a step log — one line per real step
-(`web_search: <url>`, `run: <command>`, `edit: <file>`) — so you can
-see the work progress. The bubble stays as its own message and the
-answer arrives as a second, fresh message. A plain reply arrives as
-one fresh message, with no bubble before it. Nothing is pinned: Hermes never pins,
+What you see in Telegram: a typing pulse and an instant "⏳ Queued for
+Muse..." bubble the moment your message arrives, so the chat is never
+silent during the poll gap. Once the poller run starts, up to a minute
+later, the typing indicator stays on continuously (a background loop
+re-sends it every 2 seconds, the way the hermes-agent gateway does).
+The run edits the arrival bubble: if the reply needs tool calls or
+several steps it becomes a step log — one line per real step
+(`web_search: <url>`, `run: <command>`, `edit: <file>`) — and the
+answer arrives as a fresh message; a plain reply edits the bubble into
+the answer itself when it fits one message, so the turn is one
+message. A longer plain reply is sent fresh (chunked or as a document)
+and the bubble is deleted. Nothing is pinned: Hermes never pins,
 and the bubble costs one send plus edits, not the four calls (send, pin,
 edit, unpin) a pinned placeholder used to cost. The typing loop is
 killed about 5 seconds before the reply lands, so no "typing…" lingers
@@ -107,9 +110,9 @@ Send your bot a message. It answers within about a minute.
   the typing action every 2 seconds in the background while the agent
   thinks, and stops about 5 seconds before the reply is delivered, so no
   pulse outlives the answer — the hermes-agent gateway pattern. The poll
-  gap of up to a minute (the poll floor) is quiet by design: the handler
-  sends no bubble on arrival, and the poller only shows "Processing..."
-  when the reply needs tool calls or several steps. See
+  gap of up to a minute stays visible: the handler sends the instant
+  "⏳ Queued for Muse..." bubble on arrival and stores its id, and the
+  poller edits that bubble into a step log or into the reply. See
   `docs/architecture.md`.
 - **The poller reads the queue through `tgcloud run`.** That is a
   management endpoint used off-label as the read path. It works (verified

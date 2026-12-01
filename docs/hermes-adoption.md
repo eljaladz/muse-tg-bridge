@@ -10,9 +10,9 @@ ones that do not.
 
 | Idea | How it lands here |
 | --- | --- |
-| Typing pulse on arrival | `handlers/message.js` sends `sendChatAction` typing immediately. See the limits in `docs/architecture.md`. |
+| Typing pulse and arrival bubble | `handlers/message.js` sends `sendChatAction` typing immediately and an instant "⏳ Queued for Muse..." bubble, whose id the poller reuses. See `docs/architecture.md`. |
 | Continuous typing loop, VM-side | The poller run is a live agent session, so it keeps typing alive the hermes way: `scripts/telegram.py typing-loop <chat_id>` re-sends `sendChatAction` every 2 s in the background while the agent thinks and uses tools, and is killed before the reply is delivered. One pulse lasts ~5 s; the loop is what makes it continuous. The handler cannot do this (it returns in under a second), so the loop lives in the poller, not in Serverless. The 2-second pace matches Hermes `_keep_typing`, which sends every 2 seconds. The loop is killed and the run waits ~5 s before delivering, so no pulse outlives the reply — a pulse sent just before the kill would otherwise keep showing "typing…" after the message arrived. |
-| Status bubble, edited in place (`accumulate`) | Hermes `display.tool_progress_grouping: accumulate` edits one bubble in place as tools run instead of one message per tool. The poller sends one status bubble ("Processing...") only when the reply needs tool calls or several steps, and edits it at milestones into a running step log — one line per real step (`web_search: <url>`, `run: <command>`, `edit: <file>`, ending with `done`). The bubble stays as its own message: it is the activity log, and the answer arrives as a second, fresh message. A plain reply needs no bubble at all. Never pinned: Hermes never pins, and a pin would cost an extra unpin call. |
+| Status bubble, edited in place (`accumulate`) | Hermes `display.tool_progress_grouping: accumulate` edits one bubble in place as tools run instead of one message per tool. The handler sends the arrival bubble ("⏳ Queued for Muse..."), and the poller edits that same bubble: at milestones into a running step log when the reply needs tool calls or several steps (one line per real step — `web_search: <url>`, `run: <command>`, `edit: <file>`, ending with `done`), or straight into the final reply when the answer is plain. A step log stays as its own message and the answer arrives fresh; a plain answer is the edited bubble. Never pinned: Hermes never pins, and a pin would cost an extra unpin call. |
 | Tool progress shown in chat | While working on a reply that needs several steps, edit the status bubble into an accumulating step log instead of working silently. Keep it to a few edits, one per real step (research, reading a file, composing). The poller run is the agent, so each line is a real progress note, not a per-token stream. |
 | Group gates first | `require_mention` (a message must mention the bot or reply to it), group chat allowlist, sender allowlist, bot-loop guard. See `tgcloud/lib/gates.js`. |
 | Dedup by construction | `update_id` is the primary key of the `updates` table; redelivery stores once. |
@@ -46,12 +46,11 @@ in the poller's agent instructions, not in this repo.
 The full honest account lives in `docs/limitations.md`. In short:
 already at parity are the typing loop, the accumulate bubble, gates,
 dedup, flood cooldown, owner allowlist, media caching, callback
-prefixes, per-topic sessions, and the home channel. Adoptable next,
-in order: a per-chat transcript (the biggest reply-quality win),
-long-reply-as-file, the `[[as_document]]` convention, album
-coalescing, reactions, basic slash commands, voice transcription, and
-a persisted flood cooldown. Not adoptable without replacing the bridge
-with a live gateway process: sub-second replies, live token
-streaming, real-time callback answers, in-bridge cron, concurrent
-turns, and the local Bot API server. That is a deliberate trade: no
-server, no domain, no tunnel, no bill, and it survives VM resets.
+prefixes, per-topic sessions, the home channel, the instant arrival
+bubble, and the shared per-chat transcript. Adoptable next, in order:
+the `[[as_document]]` convention, reactions, and voice transcription.
+Not adoptable without replacing the bridge with a live gateway
+process: sub-second replies, live token streaming, real-time callback
+answers, in-bridge cron, concurrent turns, and the local Bot API
+server. That is a deliberate trade: no server, no domain, no tunnel,
+no bill, and it survives VM resets.

@@ -59,7 +59,6 @@ import { pathToFileURL } from 'node:url';
 const db = new DatabaseSync(':memory:');
 db.exec("CREATE TABLE updates (update_id INTEGER PRIMARY KEY, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL DEFAULT 0, placeholder_message_id INTEGER, claimed_at INTEGER NOT NULL DEFAULT 0)");
 db.exec("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)");
-for (const id of [1, 2]) db.prepare('INSERT INTO updates (update_id, body) VALUES (?, ?)').run(id, JSON.stringify({update_id: id}));
 
 function bind(sql, params) {
   const args = [];
@@ -93,6 +92,9 @@ const adapter = {
 };
 globalThis.__dbAdapter = adapter;
 
+const { insertUpdate } = await import(pathToFileURL(process.argv[3]).href);
+await insertUpdate({ update_id: 1 }, 555);
+await insertUpdate({ update_id: 2 }, null);
 const { default: endpoint } = await import(pathToFileURL(process.argv[2]).href);
 const out = {};
 out.first = await endpoint({ op: 'read' }, {});
@@ -134,8 +136,10 @@ def _run_endpoint_harness():
         )
         harness.write_text(ENDPOINT_HARNESS)
         endpoint = ROOT / "tgcloud" / "endpoints" / "queue.js"
+        queue_lib = ROOT / "tgcloud" / "lib" / "queue.js"
         proc = subprocess.run(
-            [node, "--experimental-loader", str(loader), str(harness), str(endpoint)],
+            [node, "--experimental-loader", str(loader), str(harness),
+             str(endpoint), str(queue_lib)],
             capture_output=True, text=True, timeout=60,
         )
         if proc.returncode != 0:
@@ -165,7 +169,9 @@ class QueueLeaseTests(StateCase):
         cls.results = _run_endpoint_harness()
 
     def test_read_claims_rows(self):
-        self.assertEqual([r["update_id"] for r in self.results["first"]["rows"]], [1, 2])
+        rows = self.results["first"]["rows"]
+        self.assertEqual([r["update_id"] for r in rows], [1, 2])
+        self.assertEqual(rows[0]["placeholder_message_id"], 555)
         self.assertEqual(self.results["first"]["count"], 2)
 
     def test_concurrent_read_hands_out_nothing(self):
@@ -228,6 +234,41 @@ class OwnerTests(StateCase):
         self.assertEqual(saved["mode"], "getupdates")
 
 
+class ReadPipelineTests(StateCase):
+    def _read(self, bodies, owner):
+        rows = [{"update_id": b["update_id"], "body": json.dumps(b),
+                 "placeholder_message_id": None} for b in bodies]
+        rows[-1]["placeholder_message_id"] = 555
+        acked = []
+        with mock.patch.object(queue_tool, "_run", return_value={"rows": rows}), \
+                mock.patch.object(queue_tool, "_owner_chat_id", return_value=owner), \
+                mock.patch.object(queue_tool, "_ack",
+                                  side_effect=lambda state, app, ids, **kw: acked.extend(ids)):
+            out = queue_tool._serverless_read({"mode": "serverless"}, "app1")
+        return out, acked
+
+    def test_rejected_rows_are_deleted_not_reclaimed(self):
+        bodies = [
+            {"update_id": 1, "message": {"chat": {"id": 9}, "date": 1, "text": "group"}},
+            {"update_id": 2, "message": {"chat": {"id": 7}, "date": 2, "text": "owner"}},
+        ]
+        out, acked = self._read(bodies, owner=7)
+        self.assertEqual(acked, [1])
+        self.assertEqual(out["skipped"], 1)
+        self.assertEqual(out["rows"][0]["update_ids"], [2])
+
+    def test_unresolved_owner_does_not_wipe_queue(self):
+        bodies = [{"update_id": 1, "message": {"chat": {"id": 9}, "date": 1, "text": "x"}}]
+        out, acked = self._read(bodies, owner=None)
+        self.assertEqual(acked, [])
+        self.assertEqual(out["skipped"], 1)
+
+    def test_placeholder_reaches_the_task(self):
+        bodies = [{"update_id": 2, "message": {"chat": {"id": 7}, "date": 2, "text": "owner"}}]
+        out, _ = self._read(bodies, owner=7)
+        self.assertEqual(out["rows"][0]["placeholder_message_id"], 555)
+
+
 class CoalesceTests(StateCase):
     def test_text_then_uncaptioned_photo_coalesces(self):
         rows = [_message_row(1, 7, 100, text="look"),
@@ -259,6 +300,28 @@ class CoalesceTests(StateCase):
                 _message_row(2, 8, 101, text="b")]
         self.assertEqual(len(queue_tool._coalesce(rows)), 2)
 
+    def test_placeholder_propagates_from_later_row(self):
+        rows = [_message_row(1, 7, 100, text="look"),
+                _message_row(2, 7, 101, photo=True, placeholder=77)]
+        tasks = queue_tool._coalesce(rows)
+        self.assertEqual(tasks[0]["placeholder_message_id"], 77)
+
+    def test_sibling_arrival_bubbles_are_deleted(self):
+        rows = [_message_row(1, 7, 100, photo=True, media_group_id="g1", placeholder=111),
+                _message_row(2, 7, 101, photo=True, media_group_id="g1", placeholder=222)]
+        with mock.patch.object(telegram, "delete_message") as drop:
+            tasks = queue_tool._coalesce(rows)
+        self.assertEqual(tasks[0]["placeholder_message_id"], 111)
+        drop.assert_called_once_with(7, 222)
+
+    def test_discard_failure_is_logged(self):
+        err = io.StringIO()
+        with mock.patch.object(telegram, "delete_message",
+                               side_effect=RuntimeError("nope")), \
+                contextlib.redirect_stderr(err):
+            queue_tool._discard_bubble(7, 222)
+        self.assertIn("bubble delete failed", err.getvalue())
+
 
 class CommandTests(StateCase):
     def test_commands_are_exact(self):
@@ -278,12 +341,45 @@ class CommandTests(StateCase):
                 mock.patch.object(telegram, "send_message",
                                   side_effect=lambda chat, text: sent.append((chat, text))):
             remaining, handled = queue_tool._handle_commands(
-                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row])
+                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], 7)
         self.assertEqual(remaining, [])
         self.assertEqual(handled, 1)
         self.assertEqual(acked, [5])
         self.assertEqual(sent, [(7, "Session reset. Context cleared.")])
         self.assertEqual(transcript.get_history(7), [])
+
+    def test_command_edits_the_arrival_bubble(self):
+        row = _message_row(9, 7, 100, text="/help", placeholder=555)
+        edited, sent = [], []
+        with mock.patch.object(queue_tool, "_ack"), \
+                mock.patch.object(telegram, "edit_message_text",
+                                  side_effect=lambda chat, mid, text: edited.append((chat, mid, text))), \
+                mock.patch.object(telegram, "send_message",
+                                  side_effect=lambda chat, text: sent.append((chat, text))):
+            queue_tool._handle_commands(
+                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], 7)
+        self.assertEqual(edited, [(7, 555, queue_tool.HELP_TEXT)])
+        self.assertEqual(sent, [])
+
+    def test_command_falls_back_to_send_when_edit_fails(self):
+        row = _message_row(9, 7, 100, text="/help", placeholder=555)
+        sent = []
+        with mock.patch.object(queue_tool, "_ack"), \
+                mock.patch.object(telegram, "edit_message_text",
+                                  side_effect=RuntimeError("gone")), \
+                mock.patch.object(telegram, "send_message",
+                                  side_effect=lambda chat, text: sent.append((chat, text))):
+            queue_tool._handle_commands(
+                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], 7)
+        self.assertEqual(sent, [(7, queue_tool.HELP_TEXT)])
+
+    def test_placeholder_can_be_edited(self):
+        with mock.patch.object(
+                telegram, "api",
+                return_value={"ok": True, "result": {"message_id": 555}}) as api:
+            telegram.edit_message_text(7, 555, "Working on it: done")
+        self.assertEqual(api.call_args.args[0], "editMessageText")
+        self.assertEqual(api.call_args.args[1]["message_id"], 555)
 
 
 class ChunkTests(StateCase):

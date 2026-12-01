@@ -1,19 +1,23 @@
 // handlers/message.js — the front door. Runs on each `message` update:
-// allowlist gate, a typing pulse, then the update goes into the
-// database queue. The reply itself comes from the poller about a minute
-// later; this handler only makes arrival instant. A failed queue write
-// is reported to the user, never silently dropped.
+// allowlist gate, a typing pulse, an instant placeholder bubble, then
+// the update goes into the database queue. The reply itself comes from
+// the poller about a minute later; this handler only makes arrival
+// instant. A failed queue write is reported to the user, never silently
+// dropped.
 //
-// No status bubble here, by design: a bubble is only worth showing
-// when the reply needs tool calls or several steps, and this handler
-// cannot know that yet — it returns in under a second. The poller
-// sends "Processing..." itself when it starts multi-step work and edits it
-// at milestones into a step log (the hermes-agent `accumulate` pattern,
-// see docs/hermes-adoption.md). The bubble stays as its own message;
-// the answer arrives as a second, fresh message. A plain reply
-// needs no bubble at all: it arrives as one fresh message. Nothing is
-// ever pinned: Hermes never pins, and a pinned bubble would need an
-// extra unpin call.
+// The placeholder bubble ("⏳ Queued for Muse...") is sent here, on
+// arrival, in under a second. It closes the quiet poll gap: without it
+// the user sees one ~5 s typing pulse and then silence until the next
+// poller tick. The poller reuses this bubble — it edits it in place
+// into a step log when the reply needs tool calls or several steps, or
+// into the final reply for a plain answer (see docs/cron-task.md). The
+// bubble is best-effort: a failed send queues the message anyway with a
+// null placeholder, and the poller then replies as a fresh message. Its
+// message id travels to the poller as `placeholder_message_id`.
+//
+// A bubble is deleted whenever no row ends up referencing it: a failed
+// queue write, or a redelivered update whose `update_id` was already
+// queued (insertUpdate reports that as zero rows affected).
 import { api } from 'sdk';
 import { readSettings } from '../lib/settings.js';
 import { isAllowedMessage } from '../lib/gates.js';
@@ -31,10 +35,34 @@ export default async function (message, ctx) {
     console.error('sendChatAction failed', e && e.code, e && e.description);
   }
 
+  // Instant placeholder. Never let a send failure block the queue write:
+  // with a null id the poller just replies fresh.
+  let placeholderMessageId = null;
   try {
-    await insertUpdate(ctx.update);
+    const sent = await api.sendMessage({
+      chat_id: message.chat.id,
+      text: '⏳ Queued for Muse...',
+    });
+    placeholderMessageId = (sent && sent.message_id) || null;
+  } catch (e) {
+    console.error('placeholder bubble failed', e && e.code, e && e.description);
+  }
+
+  const dropBubble = async (id) => {
+    if (!id) return;
+    try {
+      await api.deleteMessage({ chat_id: message.chat.id, message_id: id });
+    } catch (delErr) {
+      console.error('placeholder cleanup failed', delErr);
+    }
+  };
+
+  try {
+    const inserted = await insertUpdate(ctx.update, placeholderMessageId);
+    if (!inserted) await dropBubble(placeholderMessageId);
   } catch (e) {
     console.error('queue insert failed', e);
+    await dropBubble(placeholderMessageId);
     try {
       await api.sendMessage({
         chat_id: message.chat.id,

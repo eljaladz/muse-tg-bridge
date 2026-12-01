@@ -85,10 +85,11 @@ python3 scripts/queue.py ack <update_id>...
 ## 6. Test it
 
 Send the bot `/start` and then a short message. Within about a minute
-you should see: a typing pulse, then the reply as one fresh message.
-Send it something that needs a few steps (a web search, a file to
-read) and you should see a "Processing..." bubble instead, edited at
-milestones into a step log, with the answer as a second message.
+you should see: a typing pulse and an instant "⏳ Queued for Muse..."
+bubble, then the bubble edited into the reply (one message). Send it
+something that needs a few steps (a web search, a file to read) and the
+arrival bubble becomes a step log, edited at milestones, with the
+answer as a second message.
 
 If nothing arrives, see `docs/operations.md`.
 
