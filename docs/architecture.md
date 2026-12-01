@@ -38,6 +38,15 @@ management endpoint used off-label as the read path, and Telegram
 publishes no rate limit, pricing, or quota for it. If it ever throttles,
 the poller falls back to `getUpdates` (below) instead of failing.
 
+Deploying never touches the database. `push` reports what the database
+would change; `migrate` applies it. If you change the schema and you
+skip `migrate`, the handlers fail at runtime. Adding the `claimed_at`
+column was an ordinary migration — `push`, then `migrate` backfills the
+default. Runtime settings (`owner_chat_id`, `bot_username`,
+`allowed_group_ids`) are rows in the `config` table, seeded once with
+`scripts/seed.py`; group membership after that is maintained by the bot
+itself.
+
 ## The queue lease
 
 `read` is also the claim. In one statement it takes the pending rows
@@ -62,26 +71,47 @@ instead of waiting out the lease. `count` counts rows with `status !=
 `owner_chat_id`, `bot_username`, and `allowed_group_ids` from the
 `config` table.
 
-Adding the `claimed_at` column is an ordinary migration: `npx tgcloud
-push`, then `npx tgcloud migrate` backfills the default.
-
 ## Who may be answered
 
 The owner chat is fixed, never guessed. `OWNER_CHAT_ID` in the
 environment wins; when it is unset, the poller reads the seeded
-`config.owner_chat_id` through the `settings` op. Allowed groups come
-from the seeded `config.allowed_group_ids`, cached in the poller state.
-A row is answerable when it comes from the owner or from an allowed
-group; every other chat is skipped and counted in `skipped`, and the
-rows are deleted so they cannot fill the read window. The old "first
-chat ever seen becomes the owner" behavior is gone: a stray first
-message can no longer claim the bot.
+`config.owner_chat_id` through the `settings` op. A row is answerable
+when it comes from the owner or from an allowlisted group; every other
+chat is skipped and counted in `skipped`, and the rows are deleted so
+they cannot fill the read window. The old "first chat ever seen becomes
+the owner" behavior is gone: a stray first message can no longer claim
+the bot.
 
 In a group the handler is stricter still: the group must be allowlisted
 *and* the message must address the bot — an `@bot_username` mention
 (which also covers `/command@bot_username`) or a reply to one of the
 bot's own messages. The owner gets no bypass there; a bare message is
 not for the bot.
+
+## Group auto-discovery
+
+`config.allowed_group_ids` is maintained by the bot itself, so adding a
+group needs no seeding step. Two paths cover every case:
+
+- `handlers/my_chat_member.js` runs when the bot's own membership
+  changes. If the **owner** added the bot (`new_chat_member.status` is
+  `member` or `administrator`, `from.id` is `owner_chat_id`), the group
+  id is appended to `config.allowed_group_ids`. A status of `left` or
+  `kicked` removes it — a group the bot is no longer in must never stay
+  allowlisted. Anyone other than the owner cannot enroll a group.
+- `handlers/message.js` covers the group the bot was already in before
+  this deploy, where no `my_chat_member` event fires. When the owner
+  addresses the bot in an unlisted group, the group is enrolled on the
+  spot and the message is answered. A stranger's mention enrolls
+  nothing and is still rejected by the gate.
+
+Both writes are idempotent `INSERT ... ON CONFLICT DO UPDATE` on the
+`config` row, through `lib/settings.js` (`addAllowedGroupId`,
+`removeAllowedGroupId`). The poller re-reads the allowlist from
+`settings` on every run, so a group enrolled a moment ago is answered on
+the next tick without a restart; if that lookup fails it falls back to
+the last known list, and only an unknown scope with no cache leaves
+rows untouched rather than deleting them.
 
 ## Transcript and coalescing
 

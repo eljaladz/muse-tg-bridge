@@ -225,21 +225,31 @@ class PayloadTests(TempCase):
         self.assertIn(b"\r\n\r\n500\r\n", body)
 
 
-class GroupScopeSettingsTests(TempCase):
-    def test_allowed_groups_are_cached_from_settings(self):
-        state = {"mode": "serverless"}
+class GroupScopeRefreshTests(TempCase):
+    def test_new_enrollment_is_picked_up_without_restart(self):
+        state = {"mode": "serverless", "allowed_group_ids": [-1001]}
         with mock.patch.object(queue_tool, "_serverless_settings",
-                               return_value={"allowed_group_ids": [-1001, "-1002"]}), \
+                               return_value={"allowed_group_ids": [-1001, -1002]}), \
                 mock.patch.object(queue_tool, "_save_state"):
             self.assertEqual(queue_tool._allowed_group_ids("app1", state), [-1001, -1002])
         self.assertEqual(state["allowed_group_ids"], [-1001, -1002])
 
-    def test_cached_groups_skip_the_lookup(self):
+    def test_unreachable_settings_fall_back_to_cache(self):
         state = {"mode": "serverless", "allowed_group_ids": [-1001]}
-        with mock.patch.object(queue_tool, "_serverless_settings") as settings:
+        with mock.patch.object(queue_tool, "_serverless_settings",
+                               return_value=None), \
+                mock.patch.object(queue_tool, "_save_state"):
             self.assertEqual(queue_tool._allowed_group_ids("app1", state), [-1001])
+
+    def test_getupdates_mode_uses_the_cached_scope(self):
+        state = {"mode": "getupdates", "allowed_group_ids": [-1001]}
+        with mock.patch.object(queue_tool, "_serverless_settings") as settings:
+            self.assertEqual(queue_tool._allowed_group_ids(None, state), [-1001])
         settings.assert_not_called()
 
+    def test_getupdates_mode_without_cache_is_unknown(self):
+        self.assertIsNone(
+            queue_tool._allowed_group_ids(None, {"mode": "getupdates"}))
 
 if __name__ == "__main__":
     unittest.main()

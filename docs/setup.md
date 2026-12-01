@@ -54,7 +54,14 @@ Your chat id is the number you see when you message the bot and read
 `getUpdates` (`telegram.py updates`). The bot username is the name
 without the `@`.
 
-Groups are optional:
+That is the whole setup. Groups need no seeding: add the bot to a group
+as the owner and the bot enrolls it itself (see `docs/architecture.md`,
+"Group auto-discovery"). If you asked the bot into a group before
+deploying this feature, mention the bot there once and it enrolls the
+group at that moment. Anyone other than the owner cannot enroll one, and
+kicking the bot removes the group again.
+
+To pre-empt discovery or to remove a group by hand, seed explicitly:
 
 ```bash
 python3 scripts/seed.py --owner-chat-id <id> --bot-username <name> \

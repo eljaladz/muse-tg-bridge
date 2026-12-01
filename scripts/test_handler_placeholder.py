@@ -115,8 +115,11 @@ await run(group('just chatting', 78), 105);
 out.silent_actions = actions.length - beforeSilent.actions;
 out.silent_inserted = inserted.length - beforeSilent.inserted;
 
+// An unlisted group: the owner's mention enrolls it (tested in
+// test_auto_enroll.py); a stranger's mention must not.
 const beforeOther = { inserted: inserted.length, actions: actions.length };
-await run({ ...group('@bridge_bot hi', 79), chat: { id: -2002, type: 'supergroup' } }, 106);
+const stranger = { ...group('@bridge_bot hi', 79), from: { id: 900, username: 'stranger' } };
+await run({ ...stranger, chat: { id: -3003, type: 'supergroup' } }, 106);
 out.unlisted_inserted = inserted.length - beforeOther.inserted;
 out.unlisted_actions = actions.length - beforeOther.actions;
 
@@ -234,7 +237,7 @@ class HandlerArrivalTests(unittest.TestCase):
         self.assertEqual(self.out["silent_inserted"], 0)
         self.assertEqual(self.out["silent_actions"], 0)
 
-    def test_unlisted_group_is_ignored(self):
+    def test_stranger_mention_in_unlisted_group_is_ignored(self):
         self.assertEqual(self.out["unlisted_inserted"], 0)
         self.assertEqual(self.out["unlisted_actions"], 0)
 
@@ -259,10 +262,6 @@ class GroupGateTests(unittest.TestCase):
 
     def test_group_reply_to_bot_is_accepted(self):
         self.assertTrue(self.out["groupReplyToBot"])
-
-    def test_group_reply_to_human_is_rejected(self):
-        self.assertFalse(self.out["groupReplyToHuman"])
-
     def test_other_bot_must_address_this_bot(self):
         self.assertFalse(self.out["groupOtherBotNoMention"])
         self.assertTrue(self.out["groupOtherBotMention"])

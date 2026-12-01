@@ -20,18 +20,29 @@
 // queue write, or a redelivered update whose `update_id` was already
 // queued (insertUpdate reports that as zero rows affected).
 import { api } from 'sdk';
-import { readSettings } from '../lib/settings.js';
-import { isAllowedMessage } from '../lib/gates.js';
+import { readSettings, addAllowedGroupId } from '../lib/settings.js';
+import { isAllowedMessage, addressesBot } from '../lib/gates.js';
 import { insertUpdate } from '../lib/queue.js';
 
 export default async function (message, ctx) {
   const settings = await readSettings();
-  if (!isAllowedMessage(message, settings)) return;
-
   const chat = message.chat;
   const isGroup = chat.type === 'group' || chat.type === 'supergroup';
   const threadId = message.message_thread_id || null;
   const inThread = threadId ? { message_thread_id: threadId } : {};
+
+  // On-the-fly discovery: the bot may already be in a group that was never
+  // seeded (added before this deploy), so no `my_chat_member` event fired.
+  // If the owner addresses the bot there, enroll the group now and answer.
+  // A stranger's mention is not enough: the gate below still rejects it.
+  if (isGroup && message.from && message.from.id === settings.ownerChatId
+      && !settings.allowedGroupIds.includes(chat.id)
+      && addressesBot(message, settings.botUsername)) {
+    await addAllowedGroupId(chat.id);
+    settings.allowedGroupIds.push(chat.id);
+  }
+
+  if (!isAllowedMessage(message, settings)) return;
 
   // Typing lasts about 5 seconds and is best-effort: a failure here must
   // not drop the message. The poller's typing loop takes over from here.

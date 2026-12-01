@@ -18,17 +18,58 @@ export async function readSettings() {
       'owner_chat_id is not set in the config table; run scripts/seed.py first',
     );
   }
-  let allowedGroupIds = [];
-  if (settings[ALLOWED_GROUP_IDS_KEY]) {
-    try {
-      allowedGroupIds = JSON.parse(settings[ALLOWED_GROUP_IDS_KEY]);
-    } catch {
-      allowedGroupIds = [];
-    }
-  }
   return {
     ownerChatId,
     botUsername: settings[BOT_USERNAME_KEY] || '',
-    allowedGroupIds,
+    allowedGroupIds: parseIds(settings[ALLOWED_GROUP_IDS_KEY]),
   };
+}
+
+function parseIds(raw) {
+  if (!raw) return [];
+  try {
+    const ids = JSON.parse(raw);
+    return Array.isArray(ids) ? ids.map(Number).filter(Number.isFinite) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function readRawIds() {
+  const row = await db.get(
+    'SELECT value FROM config WHERE "key" = :k',
+    { ':k': ALLOWED_GROUP_IDS_KEY },
+  );
+  return row ? row.value : '';
+}
+
+async function writeAllowedGroupIds(ids) {
+  await db.run(
+    'INSERT INTO config ("key", value, updated_at) VALUES (:k, :v, :t) ' +
+      'ON CONFLICT("key") DO UPDATE SET value = :v, updated_at = :t',
+    {
+      ':k': ALLOWED_GROUP_IDS_KEY,
+      ':v': JSON.stringify(ids),
+      ':t': Math.floor(Date.now() / 1000),
+    },
+  );
+  return ids;
+}
+
+// Group auto-discovery. The bot enrolls itself when the owner adds it to a
+// group (`my_chat_member`) or when the owner addresses it in a group it is
+// already in, so no manual seeding step is needed. Both writes are
+// idempotent, and removal is exact: an id is dropped only when present.
+export async function addAllowedGroupId(chatId) {
+  const ids = parseIds(await readRawIds());
+  const id = Number(chatId);
+  if (!Number.isFinite(id) || ids.includes(id)) return ids;
+  return writeAllowedGroupIds([...ids, id]);
+}
+
+export async function removeAllowedGroupId(chatId) {
+  const ids = parseIds(await readRawIds());
+  const id = Number(chatId);
+  if (!Number.isFinite(id) || !ids.includes(id)) return ids;
+  return writeAllowedGroupIds(ids.filter((existing) => existing !== id));
 }

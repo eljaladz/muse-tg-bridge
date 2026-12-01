@@ -188,26 +188,34 @@ def _owner_chat_id(app_id, state):
 def _allowed_group_ids(app_id, state):
     """Group chats the bot answers in; None when the scope is unknown.
 
-    A transient settings failure must not look like an empty allowlist:
-    that would delete every group row on sight and stay broken after the
-    platform recovers, so nothing is cached and nothing is filtered on
-    an unknown scope.
+    Re-queried every run, because the bot auto-enrolls groups (see
+    tgcloud/handlers/my_chat_member.js): a group added a moment ago must be
+    answered on the next poll, without a restart. A transient settings
+    failure falls back to the last known list, and only when there is no
+    cached list at all is the scope unknown — that must not look like an
+    empty allowlist, which would delete every group row on sight.
     """
     cached = state.get("allowed_group_ids")
-    if isinstance(cached, list):
-        return [int(i) for i in cached]
+    known = [int(i) for i in cached] if isinstance(cached, list) else None
     if state.get("mode") != "serverless":
-        return None
+        # No settings endpoint on this path (getUpdates talks to Telegram
+        # directly), so the last list cached by a serverless run is the only
+        # scope available. Last-known beats unknown here: a None scope would
+        # skip every group row, and the offset advance at the end of the
+        # batch would drop those rows for good.
+        return known
     payload = _serverless_settings(app_id)
-    if not payload or payload.get("allowed_group_ids") is None:
-        return None
-    try:
-        groups = [int(i) for i in payload["allowed_group_ids"]]
-    except (TypeError, ValueError):
-        return None
-    state["allowed_group_ids"] = groups
-    _save_state(state)
-    return groups
+    raw = payload.get("allowed_group_ids") if payload else None
+    if raw is not None:
+        try:
+            groups = [int(i) for i in raw]
+        except (TypeError, ValueError):
+            groups = None
+        if groups is not None:
+            state["allowed_group_ids"] = groups
+            _save_state(state)
+            return groups
+    return known
 
 
 def _ack(state, app_id, ids, defer_getupdates=False):

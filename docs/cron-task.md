@@ -23,11 +23,15 @@ export TGCLOUD_APP_ID='app<id>'
    and the poller listens to that chat. When it is unset, the poller
    reads the seeded `config.owner_chat_id` from the platform database.
    Either way the owner is fixed before the run starts; it is never
-   guessed from whichever chat arrived first. The seeded
-   `config.allowed_group_ids` adds those groups: the handler queues a
-   group message only when it mentions the bot or replies to it, and
-   the poller answers the owner's chat or an allowlisted group and
-   skips (and deletes) everything else.
+  guessed from whichever chat arrived first. Allowed groups come from
+  `config.allowed_group_ids`, which the bot maintains itself: adding the
+  bot to a group as the owner enrolls it, and the owner mentioning the
+  bot in an unseeded group enrolls it on the spot (see
+  `docs/architecture.md`, "Group auto-discovery"). The handler queues a
+  group message only when it mentions the bot or replies to it, and the
+  poller answers the owner's chat or an allowlisted group and skips (and
+  deletes) everything else. `read` re-reads that allowlist every run, so
+  a group enrolled between runs is answered on this one.
 
 2. Read the queue:
 
