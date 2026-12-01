@@ -1,0 +1,12 @@
+// Public, non-personal constants for the handlers. No secrets and no
+// personal ids here: the owner chat id, the bot username, and the allowed
+// group ids live in the `config` database table (see lib/settings.js) and
+// are seeded once with `scripts/seed.py`.
+
+// Config keys in the `config` table.
+export const OWNER_CHAT_ID_KEY = 'owner_chat_id';
+export const BOT_USERNAME_KEY = 'bot_username';
+export const ALLOWED_GROUP_IDS_KEY = 'allowed_group_ids';
+
+// How many pending updates one queue read returns.
+export const QUEUE_READ_LIMIT = 50;

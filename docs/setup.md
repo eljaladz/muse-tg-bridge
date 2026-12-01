@@ -1,0 +1,111 @@
+# Setup
+
+Everything below is a one-time setup. After it, the only recurring work
+is the once-a-minute poller run.
+
+## 1. Create the bot
+
+1. Open [@BotFather](https://t.me/BotFather), send `/newbot`, follow the
+   prompts. Keep the bot token: it is a secret.
+2. In the same chat, enable **Serverless** on the bot, then open
+   **CLI Access** and copy the CLI access token. It looks like
+   `app<id>:<secret>`. The `app<id>` part is also the app id.
+3. If you want the bot in a group, add it there and note the group chat
+   id (send a message in the group and read it back with
+   `telegram.py updates`, or ask the bot for its chat id with
+   `/start` in the group and read `getUpdates`).
+
+## 2. Install the project
+
+```bash
+git clone <your repo url> muse-tg-bridge
+cd muse-tg-bridge
+npm install
+npx tgcloud login
+```
+
+`tgcloud login` is interactive; in CI set `TGCLOUD_TOKEN` instead.
+
+## 3. Deploy and migrate
+
+```bash
+npx tgcloud status    # what changed locally vs the cloud
+npx tgcloud push      # deploy the modules
+npx tgcloud migrate   # apply schema.js to the database
+```
+
+Deploying never touches the database. `push` reports what the database
+would change; `migrate` applies it. If `push` says the database needs a
+change and you skip `migrate`, the handlers fail at runtime.
+
+## 4. Seed the runtime settings
+
+The bot needs your chat id and its own username. Both live in the
+`config` database table, seeded once:
+
+```bash
+export TELEGRAM_BOT_TOKEN='<bot token>'
+export TGCLOUD_TOKEN='<cli access token>'
+export TGCLOUD_APP_ID='app<id>'
+python3 scripts/seed.py --owner-chat-id <your chat id> --bot-username <bot username>
+```
+
+Your chat id is the number you see when you message the bot and read
+`getUpdates` (`telegram.py updates`). The bot username is the name
+without the `@`.
+
+Groups are optional:
+
+```bash
+python3 scripts/seed.py --owner-chat-id <id> --bot-username <name> \
+    --group-ids '[<group chat id>, ...]'
+```
+
+Re-running `seed.py` overwrites the settings. It never prints them.
+
+## 5. Schedule the poller
+
+The poller is a scheduled agent task that runs once a minute. The exact
+procedure is in `docs/cron-task.md`. In short, each run:
+
+```bash
+export TELEGRAM_BOT_TOKEN='<bot token>'
+export TGCLOUD_TOKEN='<cli access token>'
+export TGCLOUD_APP_ID='app<id>'
+python3 scripts/queue.py read
+```
+
+The agent reads the printed updates, replies with
+`scripts/telegram.py`, then marks them done:
+
+```bash
+python3 scripts/queue.py ack <update_id>...
+```
+
+## 6. Test it
+
+Send the bot `/start` and then a short message. Within about a minute
+you should see: a typing pulse, then the reply as one fresh message.
+Send it something that needs a few steps (a web search, a file to
+read) and you should see a "Processing..." bubble instead, edited at
+milestones into a step log, with the answer as a second message.
+
+If nothing arrives, see `docs/operations.md`.
+
+## Environment variables
+
+| Variable | What it is |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather. |
+| `TGCLOUD_TOKEN` | CLI access token, form `app<id>:<secret>`. |
+| `TGCLOUD_APP_ID` | Public app id, e.g. `app1234567`. |
+
+No token is ever written into a file in this repo. If you use Muse's
+Secure Vault, keep the tokens there and inject them at run time.
+`TGCLOUD_APP_ID` is public, so it is always set from the environment.
+When the scripts run under Muse and a token variable is not set, they
+fall back to the Secure Vault instead of failing: `scripts/tg_api.py`
+and `scripts/seed.py` use the `custom.tgcloud` connection, and
+`scripts/telegram.py` uses `custom.telegram`, both through the
+dynamic-credentials surrogate. `TGCLOUD_APP_ID` has no vault fallback
+and must always be exported.

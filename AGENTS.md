@@ -1,0 +1,103 @@
+# AGENTS.md
+
+Orientation for an AI coding assistant (or a human) working in this repo.
+Keep it short and true. All code, logs, and docs in this repo are in
+English. For the full SDK reference, see the scaffolded
+`docs/tgcloud-sdk.md` in a project created by `npm create @tgcloud/bot`.
+
+## What this project is
+
+A Telegram bot that lets its owner talk to a Muse agent. The bot runs on
+Telegram's serverless platform (V8 isolates, no server to run). A small
+Python poller on the owner's machine reads the queue once a minute and
+answers through the Bot API. There is no Cloudflare Worker, no tunnel, and
+no other hosted component by design.
+
+## Layout
+
+Everything the platform runs lives in `tgcloud/`. The rest is yours.
+
+| Path | What it is |
+| --- | --- |
+| `tgcloud/schema.js` | Database schema, tables as named exports. One file. |
+| `tgcloud/lib/` | Shared modules. Subdirectories allowed. |
+| `tgcloud/handlers/` | Update handlers, one level only. Names match Telegram Bot API update types (`message`, `callback_query`, …). |
+| `tgcloud/endpoints/` | Functions the Mini App calls (`POST /api/<name>`), one level only. `queue.js` is the exception: it is poller-only and refuses Mini App calls. |
+| `scripts/` | Python (stdlib only) poller and helpers. No secrets in them. |
+| `docs/` | Architecture, setup, operations, Hermes adoption, rich messages. |
+| `.tgcloud/` | CLI state (credentials, snapshot, cached layout). Never edit or read from here. |
+
+Only `.js` files under `tgcloud/` (`schema.js`, `lib/`, `handlers/`,
+`endpoints/`) are deployed as code. Everything else is local-only. Module
+names are relative to `tgcloud/`: `tgcloud/handlers/message.js` is the
+module `handlers/message`.
+
+## Module system — the rules that bite
+
+- Import project modules by relative path WITH the `.js` extension; import
+  the SDK by name (`from 'sdk'`, `from 'sdk/db'`).
+- No filesystem, no npm packages at runtime. Only `sdk` and your own
+  project modules exist.
+- A handler's `export default` is invoked with the update's payload as the
+  first argument (`update.message` for `handlers/message`) and the full
+  `Update` (with `update_id`) as `ctx.update`.
+- Every DB call is async — always `await`.
+- No foreign keys. `.references()` and `foreignKey()` throw at declaration.
+- Drops happen only via `.deprecated('reason')`. Deleting a declaration
+  does not drop anything.
+- A handler cannot wait for Muse. It must record the update and return
+  fast. Long work belongs to the poller.
+
+## The two halves
+
+- **Serverless side (`tgcloud/`):** reactive only. Gate the sender, send
+  a typing pulse, write the update into the `updates` table, return.
+  Never put a secret in deployed code; runtime settings live in the
+  `config` table, seeded once with `scripts/seed.py`. No status bubble
+  on arrival: the poller sends "Processing..." itself, only when the
+  reply needs tool calls or several steps.
+- **Poller side (`scripts/queue.py`, `scripts/telegram.py`):** runs once
+  a minute as a scheduled agent task (see `docs/cron-task.md`). Reads
+  pending rows through `tgcloud run` (`endpoints/queue`), replies through
+  the Bot API as a fresh message — preceded, when the reply needs several
+  steps, by a "Processing..." bubble edited at milestones into a step log
+  (`web_search: <url>`, `run: <command>`, `edit: <file>`, ending with
+  `done`) that stays as its own message — then acks the row. If the
+  serverless path fails three times in a row, it switches to `getUpdates`
+  polling and switches back when the platform recovers. See
+  `docs/architecture.md` for the state machine. Rich replies use
+  `--parse-mode HTML` or `send-rich` (see `docs/rich-messages.md`).
+
+## Deploy & migrate workflow
+
+```
+npx tgcloud status     # what changed locally vs the cloud
+npx tgcloud push       # deploy modules to the cloud
+npx tgcloud migrate    # apply tgcloud/schema.js changes to the database
+npx tgcloud run <module> [args]   # execute a handler or endpoint server-side
+npx tgcloud webhook    # show the bot's webhook and whether it matches your handlers
+```
+
+Deploying never touches the database. Schema sync is a separate, explicit
+step: `push` reports what the DB would change but applies nothing; run
+`migrate` to apply it. The platform manages the bot's webhook, derived
+from deployed `handlers/*`, and refreshes it on `push`.
+
+## Conventions
+
+- Never commit a token, secret, chat id, or personal identifier. Use
+  environment variables and the seeded `config` table.
+- Never print a secret in logs. The poller prints update ids and counts
+  only.
+- Keep the poller stdlib-only Python, so it runs anywhere Python 3.12+
+  exists with no install step.
+- Tokens come from the environment first; when a token variable is not
+  set, the scripts fall back to Muse's Secure Vault through the
+  dynamic-credentials surrogate (`custom.tgcloud` for the management
+  API, `custom.telegram` for the Bot API). The surrogate must go into
+  the Bot API URL raw, never URL-encoded.
+- The `/run` response wraps the endpoint's return value twice (once by
+  the management API, once by the run envelope), so `queue.py` peels
+  both `result` layers before reading rows.
+- When a platform limit is unknown, say so in the docs instead of quoting
+  a number.

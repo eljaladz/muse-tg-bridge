@@ -1,0 +1,1 @@
+{"description":"Talk to Muse from Telegram: fully Telegram Serverless bot with a 1-minute poller.","devDependencies":{"@tgcloud/cli":"^0.2.0"},"license":"MIT","name":"muse-tg-bridge","private":true,"scripts":{"deploy":"tgcloud push","migrate":"tgcloud migrate","run":"tgcloud run","status":"tgcloud status"},"type":"module","version":"0.1.0"}
