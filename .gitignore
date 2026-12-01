@@ -1,6 +1,7 @@
 # Secrets and local state. Nothing below is ever committed.
 .env
 .env.*
+*.env
 !.env.example
 .tgcloud/
 node_modules/
