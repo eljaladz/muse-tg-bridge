@@ -159,8 +159,17 @@ def _check(result):
     return result["result"]
 
 
-def send_message(chat_id, text, parse_mode=None):
-    payload = {"chat_id": chat_id, "text": text}
+def _topic(payload, thread_id=None, reply_to_id=None):
+    """Attach forum-topic and reply targeting to a Bot API payload."""
+    if thread_id:
+        payload["message_thread_id"] = int(thread_id)
+    if reply_to_id:
+        payload["reply_to_message_id"] = int(reply_to_id)
+    return payload
+
+
+def send_message(chat_id, text, parse_mode=None, thread_id=None, reply_to_id=None):
+    payload = _topic({"chat_id": chat_id, "text": text}, thread_id, reply_to_id)
     if parse_mode:
         payload["parse_mode"] = parse_mode
     return _check(api("sendMessage", payload))
@@ -173,31 +182,34 @@ def edit_message_text(chat_id, message_id, text, parse_mode=None):
     return _check(api("editMessageText", payload))
 
 
-def send_rich_message(chat_id, rich_message):
+def send_rich_message(chat_id, rich_message, thread_id=None, reply_to_id=None):
     """Send a Telegram Rich Message (sendRichMessage, Bot API 10.2+).
 
     rich_message is the InputRichMessage object: exactly one of
     blocks, html, or markdown, plus optional media / is_rtl.
     """
-    return _check(api("sendRichMessage",
-                      {"chat_id": chat_id, "rich_message": rich_message}))
+    return _check(api("sendRichMessage", _topic(
+        {"chat_id": chat_id, "rich_message": rich_message},
+        thread_id, reply_to_id)))
 
 
-def send_chat_action(chat_id, action="typing"):
-    return _check(api("sendChatAction", {"chat_id": chat_id, "action": action}))
+def send_chat_action(chat_id, action="typing", thread_id=None):
+    return _check(api("sendChatAction", _topic(
+        {"chat_id": chat_id, "action": action}, thread_id)))
 
 
-def typing_loop(chat_id, interval=2.0, max_duration=120.0):
+def typing_loop(chat_id, interval=2.0, max_duration=120.0, thread_id=None):
     """Keep the typing indicator alive until killed or the TTL expires.
 
     Telegram's typing action lasts about 5 seconds, so re-send it every
     <interval> seconds (default 2, the hermes-agent gateway pace it
     borrows). Stops cleanly on SIGTERM/SIGINT or once max_duration
     seconds have passed, whichever comes first. Prints one JSON line on
-    start (pid, chat_id, interval, max_duration) and one on stop
-    (pulses, stopped_reason), so the caller can track it. Best-effort per
-    pulse: a single failed send — including a flood cooldown — is logged
-    to stderr and the loop keeps going.
+    start (pid, chat_id, interval, max_duration, thread_id) and one on
+    stop (pulses, stopped_reason), so the caller can track it. Best-effort
+    per pulse: a single failed send — including a flood cooldown — is
+    logged to stderr and the loop keeps going. `thread_id` keeps the
+    pulses inside a forum topic.
     """
     import signal
 
@@ -210,7 +222,7 @@ def typing_loop(chat_id, interval=2.0, max_duration=120.0):
     signal.signal(signal.SIGINT, _stop)
     print(json.dumps({"ok": True, "command": "typing-loop",
                       "chat_id": chat_id, "interval": interval,
-                      "max_duration": max_duration,
+                      "max_duration": max_duration, "thread_id": thread_id,
                       "pid": os.getpid()}), flush=True)
     start = time.monotonic()
     pulses = 0
@@ -223,7 +235,7 @@ def typing_loop(chat_id, interval=2.0, max_duration=120.0):
             break
         pulses += 1
         try:
-            send_chat_action(chat_id)
+            send_chat_action(chat_id, thread_id=thread_id)
         except Exception as e:  # noqa: BLE001 - one failed pulse must not kill the loop
             print(f"typing pulse failed: {e}", file=sys.stderr, flush=True)
         # Sleep in small steps so a stop signal or the TTL ends it promptly.
@@ -260,7 +272,7 @@ def download(file_id, update_id):
             "size": local.stat().st_size}
 
 
-def send_file(chat_id, kind, path, caption=None):
+def send_file(chat_id, kind, path, caption=None, thread_id=None, reply_to_id=None):
     import mimetypes
     remaining = _flood_remaining()
     if remaining > 0:
@@ -280,6 +292,12 @@ def send_file(chat_id, kind, path, caption=None):
     if caption:
         body += f"--{boundary}\r\n".encode()
         body += f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption}\r\n'.encode()
+    for name, value in (("message_thread_id", thread_id),
+                        ("reply_to_message_id", reply_to_id)):
+        if value:
+            body += f"--{boundary}\r\n".encode()
+            body += (f'Content-Disposition: form-data; name="{name}"'
+                     f"\r\n\r\n{int(value)}\r\n").encode()
     body += f"--{boundary}\r\n".encode()
     body += (f'Content-Disposition: form-data; name="{field}"; '
              f'filename="{filename}"\r\n'
@@ -409,21 +427,29 @@ def chunk_text(text, limit=MAX_TEXT):
     return out
 
 
-def send_smart(chat_id, text, parse_mode=None):
-    """Send text as one message, numbered chunks, or a .md document."""
+def send_smart(chat_id, text, parse_mode=None, thread_id=None, reply_to_id=None):
+    """Send text as one message, numbered chunks, or a .md document.
+
+    `thread_id` keeps every part in the same forum topic; `reply_to_id`
+    targets the incoming message and is used on the first part only.
+    """
     if len(text) <= MAX_TEXT:
         return {"ok": True, "method": "message",
-                "message": send_message(chat_id, text, parse_mode)}
+                "message": send_message(chat_id, text, parse_mode,
+                                        thread_id, reply_to_id)}
     chunks = chunk_text(text)
     if (len(text) <= MAX_DOCUMENT and len(chunks) <= MAX_CHUNKS
             and all(len(c) <= MAX_TEXT for c in chunks)):
-        messages = [send_message(chat_id, c, parse_mode) for c in chunks]
+        messages = [send_message(chat_id, c, parse_mode, thread_id,
+                                 reply_to_id if i == 0 else None)
+                    for i, c in enumerate(chunks)]
         return {"ok": True, "method": "chunks", "count": len(chunks),
                 "messages": messages}
     OUTGOING.mkdir(parents=True, exist_ok=True)
     path = OUTGOING / f"{int(time.time())}_reply.md"
     path.write_text(text, encoding="utf-8")
-    result = send_file(chat_id, "document", str(path), text[:MAX_CAPTION])
+    result = send_file(chat_id, "document", str(path), text[:MAX_CAPTION],
+                       thread_id, reply_to_id)
     return {"ok": True, "method": "document", "path": str(path),
             "message": result}
 
@@ -444,6 +470,8 @@ def main():
     parser.add_argument("--offset", type=int, default=None)
     parser.add_argument("--interval", type=float, default=2.0)
     parser.add_argument("--max-duration", type=float, default=120.0)
+    parser.add_argument("--thread-id", type=int, default=None)
+    parser.add_argument("--reply-to", type=int, default=None)
     parser.add_argument("--parse-mode", choices=["HTML", "MarkdownV2"],
                         default=None)
     args = parser.parse_args()
@@ -451,26 +479,30 @@ def main():
 
     try:
         if args.command == "send":
-            print(json.dumps(send_smart(int(r[0]), r[1], args.parse_mode)))
+            print(json.dumps(send_smart(int(r[0]), r[1], args.parse_mode,
+                                        args.thread_id, args.reply_to)))
         elif args.command == "edit":
             print(json.dumps(edit_message_text(int(r[0]), int(r[1]), r[2],
                                              args.parse_mode)))
         elif args.command == "send-rich":
             with open(r[1], encoding="utf-8") as f:
                 rich = json.load(f)
-            print(json.dumps(send_rich_message(int(r[0]), rich)))
+            print(json.dumps(send_rich_message(int(r[0]), rich,
+                                              args.thread_id, args.reply_to)))
         elif args.command == "typing":
-            print(json.dumps(send_chat_action(int(r[0]))))
+            print(json.dumps(send_chat_action(int(r[0]), thread_id=args.thread_id)))
         elif args.command == "typing-loop":
             typing_loop(int(r[0]), interval=args.interval,
-                        max_duration=args.max_duration)
+                        max_duration=args.max_duration,
+                        thread_id=args.thread_id)
         elif args.command == "delete":
             print(json.dumps(delete_message(int(r[0]), int(r[1]))))
         elif args.command == "download":
             print(json.dumps(download(r[0], r[1])))
         elif args.command == "send-file":
             print(json.dumps(send_file(int(r[0]), r[1], r[2],
-                                     r[3] if len(r) > 3 else None)))
+                                     r[3] if len(r) > 3 else None,
+                                     args.thread_id, args.reply_to)))
         elif args.command == "webhook":
             if r[0] == "info":
                 print(json.dumps(_check(api("getWebhookInfo", {}))))

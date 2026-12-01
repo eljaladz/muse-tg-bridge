@@ -1,29 +1,31 @@
-// Who may use the bot. DM: only the owner. Groups: the owner, or a
-// message that mentions this bot or replies to one of its messages.
-// Messages from other bots are ignored unless they address this bot
-// directly (bot-loop guard). Groups not on the allowlist are ignored.
+// Who may use the bot. DM: only the owner. Groups and supergroups must
+// be on the allowlist AND address this bot: an @username mention (which
+// also covers "/command@username"), or a reply to one of its messages.
+// The owner gets no bypass in a group — a bare message there is not for
+// us, and answering it would make the bot talk over the room.
 export function isAllowedMessage(message, settings) {
   if (!message || !message.chat) return false;
   const chat = message.chat;
   if (chat.type === 'private') {
-    return message.from && message.from.id === settings.ownerChatId;
+    return !!(message.from && message.from.id === settings.ownerChatId);
   }
   if (chat.type === 'group' || chat.type === 'supergroup') {
     if (!settings.allowedGroupIds.includes(chat.id)) return false;
-    if (message.from && message.from.id === settings.ownerChatId) return true;
-    const text = message.text || message.caption || '';
-    const addressed =
-      text.includes(`@${settings.botUsername}`) ||
-      (message.reply_to_message &&
-        message.reply_to_message.from &&
-        message.reply_to_message.from.username === settings.botUsername);
-    if (message.from && message.from.is_bot) {
-      // Another bot: only when it talks to this bot by name or by reply.
-      return !!addressed;
-    }
-    return !!addressed;
+    return addressesBot(message, settings.botUsername);
   }
   return false;
+}
+
+// Whether a message in a group is addressed to this bot. `@name` anywhere
+// covers a plain mention and a `/command@name`; a reply to one of the
+// bot's own messages counts too.
+export function addressesBot(message, botUsername) {
+  if (!botUsername) return false;
+  const mention = `@${botUsername}`;
+  const text = message.text || message.caption || '';
+  if (text.includes(mention)) return true;
+  const reply = message.reply_to_message;
+  return !!(reply && reply.from && reply.from.username === botUsername);
 }
 
 // True when a callback press may be queued: the presser is the owner, or

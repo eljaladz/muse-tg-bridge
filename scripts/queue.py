@@ -6,14 +6,19 @@ Reads pending updates from the Serverless database queue (through
 failed three times in a row, switches to plain `getUpdates` polling
 until the platform recovers. State lives in state/poll-state.json.
 
-The owner chat is deterministic: the `OWNER_CHAT_ID` environment
-variable when it is a chat id, otherwise the owner_chat_id seeded in
-the Serverless settings. It is never guessed from message traffic.
+The owner chat and the allowed group ids are deterministic: the
+`OWNER_CHAT_ID` environment variable, otherwise the seeded Serverless
+settings. They are never guessed from message traffic. A row is
+answerable when it comes from the owner or from an allowed group; rows
+from any other chat are deleted on sight.
 
 A serverless `read` also claims its rows: they are marked `processing`
 for a five-minute lease and are not returned again until the lease
 expires or they are released. Slash commands and album coalescing are
-handled here, so the agent only ever sees owner tasks.
+handled here, so the agent only ever sees tasks for allowed chats.
+Each task carries the forum `thread_id` and the `reply_to_id` to answer
+under, the transcript for that topic, and a `reply_header` for bot
+senders.
 
 Commands:
   queue.py read            claim and print tasks as JSON
@@ -38,7 +43,8 @@ MAX_REPLIED = 5000
 HISTORY_TURNS = 15
 
 DEFAULT_STATE = {"mode": "serverless", "failures": 0, "offset": 0,
-                 "owner_chat_id": None, "replied": [], "flood_until": 0}
+                 "owner_chat_id": None, "allowed_group_ids": None,
+                 "replied": [], "flood_until": 0}
 
 HELP_TEXT = ("Commands:\n"
              "/new or /reset - clear the transcript for this chat\n"
@@ -102,14 +108,20 @@ def _command_of(text):
     return None
 
 
-def _apply_owner_filter(rows, owner_id):
-    """Keep only rows from the owner chat; an unknown owner keeps nothing."""
+def _scope(owner_id, allowed_group_ids=()):
+    """Chats the bot may answer: the owner plus the allowed groups."""
+    allowed = set(allowed_group_ids or ())
+    if owner_id is not None:
+        allowed.add(owner_id)
+    return allowed
+
+
+def _apply_chat_filter(rows, owner_id, allowed_group_ids=()):
+    """Keep rows the bot may answer; an unresolved scope keeps nothing."""
+    allowed = _scope(owner_id, allowed_group_ids)
     kept, skipped = [], []
     for row in rows:
-        if owner_id is not None and _chat_id_of(row["body"]) == owner_id:
-            kept.append(row)
-        else:
-            skipped.append(row)
+        (kept if _chat_id_of(row["body"]) in allowed else skipped).append(row)
     return kept, skipped
 
 
@@ -173,6 +185,31 @@ def _owner_chat_id(app_id, state):
     return None
 
 
+def _allowed_group_ids(app_id, state):
+    """Group chats the bot answers in; None when the scope is unknown.
+
+    A transient settings failure must not look like an empty allowlist:
+    that would delete every group row on sight and stay broken after the
+    platform recovers, so nothing is cached and nothing is filtered on
+    an unknown scope.
+    """
+    cached = state.get("allowed_group_ids")
+    if isinstance(cached, list):
+        return [int(i) for i in cached]
+    if state.get("mode") != "serverless":
+        return None
+    payload = _serverless_settings(app_id)
+    if not payload or payload.get("allowed_group_ids") is None:
+        return None
+    try:
+        groups = [int(i) for i in payload["allowed_group_ids"]]
+    except (TypeError, ValueError):
+        return None
+    state["allowed_group_ids"] = groups
+    _save_state(state)
+    return groups
+
+
 def _ack(state, app_id, ids, defer_getupdates=False):
     """Internal non-printing ack; cmd_ack and command handling share it.
 
@@ -207,8 +244,21 @@ def _dedup_replied(state, app_id, rows):
     return fresh, dups
 
 
+def _reply_header(msg):
+    """`to: @bot` prefix when another bot sent the message, else ''.
+
+    Bot-to-bot protocol: an answer to a bot opens with the recipient so
+    the other agent knows the message is addressed to it.
+    """
+    sender = msg.get("from") or {}
+    username = sender.get("username")
+    if sender.get("is_bot") and username:
+        return f"to: @{username}\n\n"
+    return ""
+
+
 def _coalesce(rows):
-    """Group owner rows into tasks; rows are already command-free."""
+    """Group allowed rows into tasks; rows are already command-free."""
     tasks = []
     current = None
     last_msg = None
@@ -233,9 +283,13 @@ def _coalesce(rows):
                 "update_ids": [row["update_id"]],
                 "bodies": [body],
                 "placeholder_message_id": row.get("placeholder_message_id"),
+                "thread_id": msg.get("message_thread_id"),
+                "reply_to_id": msg.get("message_id"),
+                "reply_header": _reply_header(msg),
                 # read before the new turns are recorded: the context as it
-                # stood when the update arrived
-                "history": transcript.get_history(chat_id, HISTORY_TURNS),
+                # stood when the update arrived, for this topic alone
+                "history": transcript.get_history(
+                    chat_id, HISTORY_TURNS, msg.get("message_thread_id")),
             }
             tasks.append(current)
         last_msg = msg
@@ -243,7 +297,13 @@ def _coalesce(rows):
 
 
 def _joins(msg, last_msg):
-    """Whether msg continues the open task whose last row was last_msg."""
+    """Whether msg continues the open task whose last row was last_msg.
+
+    A forum topic is a separate conversation: rows from different topics
+    never share a task, or the reply would land in the wrong one.
+    """
+    if msg.get("message_thread_id") != last_msg.get("message_thread_id"):
+        return False
     group = msg.get("media_group_id")
     if group is not None and group == last_msg.get("media_group_id"):
         return True
@@ -252,7 +312,7 @@ def _joins(msg, last_msg):
                 and 0 <= _msg_date(msg) - _msg_date(last_msg) <= 30)
 
 
-def _status_text(state, app_id, chat_id):
+def _status_text(state, app_id, chat_id, thread_id=None):
     if state["mode"] == "serverless":
         queued = _run(app_id, {"op": "count"}).get("rows")
     else:
@@ -260,7 +320,7 @@ def _status_text(state, app_id, chat_id):
     flood = tg_api.check_flood_cooldown()
     flood_line = (f"flood: cooling {round(flood['remaining'])}s"
                   if flood.get("cooling") else "flood: clear")
-    entries = len(transcript.get_history(chat_id, 1000))
+    entries = len(transcript.get_history(chat_id, 1000, thread_id))
     return "\n".join([
         f"mode: {state['mode']}",
         f"queue: {queued}",
@@ -281,7 +341,7 @@ def _discard_bubble(chat_id, message_id):
               file=sys.stderr)
 
 
-def _reply_in_bubble(row, chat_id, text):
+def _reply_in_bubble(row, chat_id, text, thread_id=None):
     """Answer a command in its arrival bubble; send fresh if that fails."""
     message_id = row.get("placeholder_message_id")
     if message_id:
@@ -290,32 +350,35 @@ def _reply_in_bubble(row, chat_id, text):
             return
         except Exception:
             pass
-    telegram.send_message(chat_id, text)
+    telegram.send_message(chat_id, text, thread_id=thread_id)
 
 
-def _run_command(state, app_id, chat_id, cmd, row):
+def _run_command(state, app_id, chat_id, cmd, row, thread_id=None):
     if cmd in ("new", "reset"):
-        transcript.clear_history(chat_id)
-        _reply_in_bubble(row, chat_id, "Session reset. Context cleared.")
+        transcript.clear_history(chat_id, thread_id)
+        _reply_in_bubble(row, chat_id, "Session reset. Context cleared.", thread_id)
     elif cmd == "status":
-        _reply_in_bubble(row, chat_id, _status_text(state, app_id, chat_id))
+        _reply_in_bubble(row, chat_id,
+                         _status_text(state, app_id, chat_id, thread_id), thread_id)
     else:  # help
-        _reply_in_bubble(row, chat_id, HELP_TEXT)
+        _reply_in_bubble(row, chat_id, HELP_TEXT, thread_id)
 
 
-def _handle_commands(state, app_id, rows, owner_id):
+def _handle_commands(state, app_id, rows, allowed_chats):
     """Run slash commands; return (remaining rows, acked command count)."""
     remaining, handled = [], 0
     for row in rows:
         body = row["body"]
         chat_id = _chat_id_of(body)
-        cmd = (_command_of(_message_of(body).get("text"))
-               if chat_id == owner_id else None)
+        msg = _message_of(body)
+        cmd = (_command_of(msg.get("text"))
+               if chat_id in allowed_chats else None)
         if cmd is None:
             remaining.append(row)
             continue
         try:
-            _run_command(state, app_id, chat_id, cmd, row)
+            _run_command(state, app_id, chat_id, cmd, row,
+                         msg.get("message_thread_id"))
             _ack(state, app_id, [row["update_id"]],
                  defer_getupdates=(state["mode"] != "serverless"))
             handled += 1
@@ -335,16 +398,17 @@ def _serverless_read(state, app_id):
         rows.append({"update_id": r["update_id"], "body": json.loads(r["body"]),
                      "placeholder_message_id": r.get("placeholder_message_id")})
     owner_id = _owner_chat_id(app_id, state)
-    kept, skipped = _apply_owner_filter(rows, owner_id)
+    groups = _allowed_group_ids(app_id, state)
+    allowed_chats = _scope(owner_id, groups)
+    kept, skipped = _apply_chat_filter(rows, owner_id, groups)
     # Rejected rows must not stay claimed: they would be re-read and
     # re-skipped every lease period, and the lowest ids would permanently
-    # fill the read window. Delete them, but only when the owner was
-    # actually resolved — a transient settings failure must not wipe the
-    # queue.
-    if owner_id is not None and skipped:
+    # fill the read window. Delete them only when the scope actually
+    # resolved — a transient settings failure must not wipe the queue.
+    if owner_id is not None and groups is not None and skipped:
         _ack(state, app_id, [r["update_id"] for r in skipped])
     fresh, _dups = _dedup_replied(state, app_id, kept)
-    remaining, handled = _handle_commands(state, app_id, fresh, owner_id)
+    remaining, handled = _handle_commands(state, app_id, fresh, allowed_chats)
     tasks = _coalesce(remaining)
     state["failures"] = 0
     _save_state(state)
@@ -358,8 +422,9 @@ def _getupdates_read(state):
     rows = [{"update_id": u["update_id"], "body": u,
              "placeholder_message_id": None} for u in updates]
     owner_id = _owner_chat_id(None, state)
-    kept, skipped = _apply_owner_filter(rows, owner_id)
-    remaining, handled = _handle_commands(state, None, kept, owner_id)
+    allowed_chats = _scope(owner_id, _allowed_group_ids(None, state))
+    kept, skipped = _apply_chat_filter(rows, owner_id, allowed_chats)
+    remaining, handled = _handle_commands(state, None, kept, allowed_chats)
     tasks = _coalesce(remaining)
     # An offset confirms everything at or below it, so it can only move
     # once no task is left for the agent: with work pending, the agent's

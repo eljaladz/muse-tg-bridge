@@ -25,8 +25,16 @@ TRANSCRIPT_DIR = HERE.parent / "state" / "transcripts"
 MAX_STORED = 100
 
 
-def _path(chat_id):
-    return TRANSCRIPT_DIR / f"{chat_id}.jsonl"
+def _path(chat_id, thread_id=None):
+    """A chat's transcript file; a forum topic gets its own file.
+
+    Topics are separate conversations, so a topic's history must not mix
+    with the room's: `<chat_id>_<thread_id>.jsonl` when the update has a
+    `message_thread_id`, `<chat_id>.jsonl` otherwise.
+    """
+    if thread_id is None:
+        return TRANSCRIPT_DIR / f"{chat_id}.jsonl"
+    return TRANSCRIPT_DIR / f"{chat_id}_{thread_id}.jsonl"
 
 
 def _records(path):
@@ -65,8 +73,8 @@ def _rewrite(path, records):
         raise
 
 
-def append_turn(chat_id, role, text, media_files=None, ts=None):
-    path = _path(chat_id)
+def append_turn(chat_id, role, text, media_files=None, ts=None, thread_id=None):
+    path = _path(chat_id, thread_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     rec = {"ts": int(ts if ts is not None else time.time()),
            "role": str(role), "text": str(text),
@@ -81,15 +89,15 @@ def append_turn(chat_id, role, text, media_files=None, ts=None):
     return rec
 
 
-def get_history(chat_id, max_turns=15):
+def get_history(chat_id, max_turns=15, thread_id=None):
     if max_turns <= 0:
         return []
-    return _records(_path(chat_id))[-max_turns:]
+    return _records(_path(chat_id, thread_id))[-max_turns:]
 
 
-def clear_history(chat_id):
+def clear_history(chat_id, thread_id=None):
     try:
-        _path(chat_id).unlink()
+        _path(chat_id, thread_id).unlink()
     except FileNotFoundError:
         pass
     return True
@@ -108,15 +116,18 @@ def main():
     get.add_argument("--max-turns", type=int, default=15)
     clear = sub.add_parser("clear")
     clear.add_argument("chat_id")
+    for p in (append, get, clear):
+        p.add_argument("--thread-id", type=int, default=None)
     args = parser.parse_args()
     try:
         if args.cmd == "append":
             print(json.dumps(append_turn(args.chat_id, args.role, args.text,
-                                         args.media)))
+                                         args.media, thread_id=args.thread_id)))
         elif args.cmd == "get":
-            print(json.dumps(get_history(args.chat_id, args.max_turns)))
+            print(json.dumps(get_history(args.chat_id, args.max_turns,
+                                         args.thread_id)))
         else:
-            print(json.dumps({"ok": clear_history(args.chat_id)}))
+            print(json.dumps({"ok": clear_history(args.chat_id, args.thread_id)}))
     except Exception as e:  # noqa: BLE001 - one JSON error line, exit 1
         print(json.dumps({"ok": False, "error": str(e)[:300]}), file=sys.stderr)
         sys.exit(1)

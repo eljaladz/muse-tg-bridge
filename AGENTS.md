@@ -50,33 +50,38 @@ module `handlers/message`.
 
 ## The two halves
 
-- **Serverless side (`tgcloud/`):** reactive only. Gate the sender, send
-  a typing pulse, send the instant "⏳ Queued for Muse..." bubble, write
-  the update (with that bubble's id as `placeholder_message_id`) into
-  the `updates` table, return. Never put a secret in deployed code;
-  runtime settings live in the `config` table, seeded once with
-  `scripts/seed.py`.
+- **Serverless side (`tgcloud/`):** reactive only. Gate the sender (DM:
+  owner; group: allowlisted and @mentioned or a reply to the bot), send
+  a typing pulse in the message's thread, send the instant "⏳ Queued
+  for Muse..." bubble in a DM only (groups queue silently so other bots
+  do not answer it), write the update (with that bubble's id as
+  `placeholder_message_id`) into the `updates` table, return. Never put
+  a secret in deployed code; runtime settings live in the `config`
+  table, seeded once with `scripts/seed.py`.
 - **Poller side (`scripts/queue.py`, `scripts/telegram.py`,
   `scripts/transcript.py`):** runs once a minute as a scheduled agent
   task (see `docs/cron-task.md`). `queue.py read` claims pending rows
   through `tgcloud run` (`endpoints/queue`) for a 300 s lease and
-  returns coalesced tasks plus the chat's recent transcript; `/new`,
+  returns coalesced tasks plus that conversation's transcript; `/new`,
   `/reset`, `/status`, `/help` are handled there, before the model ever
-  sees them. It replies by editing that arrival bubble — into a step log at
-  milestones when the reply needs several steps (`web_search: <url>`,
-  `run: <command>`, `edit: <file>`, ending with `done`) and then
-  sending the answer fresh, or straight into the reply for a plain
-  answer — then appends both turns to
-  `state/transcripts/<chat_id>.jsonl` and acks the task's update ids
-  (or `release`s them on a transient failure). `telegram.py send`
-  chunks long text and falls back to a `.md` document; `typing-loop`
-  self-terminates after 120 s; a Telegram 429 sets a flood cooldown that
-  blocks all outbound calls. The owner is fixed: `OWNER_CHAT_ID` in the
-  environment, else the seeded `config.owner_chat_id`. If the serverless
-  path fails three times in a row, it switches to `getUpdates` polling
-  and back when the platform recovers (see `docs/architecture.md`).
-  Rich replies use `--parse-mode HTML` or `send-rich` (see
-  `docs/rich-messages.md`).
+  sees them. A task carries `thread_id`, `reply_to_id`, and
+  `reply_header` (`to: @bot` for bot senders). It replies by editing the
+  arrival bubble — into a step log at milestones when the reply needs
+  several steps (`web_search: <url>`, `run: <command>`, `edit: <file>`,
+  ending with `done`) and then sending the answer fresh, or straight
+  into the reply for a plain answer — then appends both turns to
+  `state/transcripts/<chat_id>[_<thread_id>].jsonl` and acks the task's
+  update ids (or `release`s them on a transient failure). `telegram.py
+  send` chunks long text and falls back to a `.md` document;
+  `--thread-id`/`--reply-to` target a forum topic and message;
+  `typing-loop` self-terminates after 120 s; a Telegram 429 sets a
+  flood cooldown that blocks all outbound calls. The owner is fixed:
+  `OWNER_CHAT_ID` in the environment, else the seeded
+  `config.owner_chat_id`; allowed groups come from
+  `config.allowed_group_ids`. If the serverless path fails three times
+  in a row, it switches to `getUpdates` polling and back when the
+  platform recovers (see `docs/architecture.md`). Rich replies use
+  `--parse-mode HTML` or `send-rich` (see `docs/rich-messages.md`).
 
 ## Deploy & migrate workflow
 

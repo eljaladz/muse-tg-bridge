@@ -20,10 +20,14 @@ export TGCLOUD_APP_ID='app<id>'
    `TGCLOUD_APP_ID` is public and must always be exported.
 
    `OWNER_CHAT_ID` is optional. Set it to the owner's numeric chat id
-   and the poller listens to that chat only. When it is unset, the
-   poller reads the seeded `config.owner_chat_id` from the platform
-   database. Either way the owner is fixed before the run starts; it is
-   never guessed from whichever chat arrived first.
+   and the poller listens to that chat. When it is unset, the poller
+   reads the seeded `config.owner_chat_id` from the platform database.
+   Either way the owner is fixed before the run starts; it is never
+   guessed from whichever chat arrived first. The seeded
+   `config.allowed_group_ids` adds those groups: the handler queues a
+   group message only when it mentions the bot or replies to it, and
+   the poller answers the owner's chat or an allowlisted group and
+   skips (and deletes) everything else.
 
 2. Read the queue:
 
@@ -49,33 +53,51 @@ python3 scripts/queue.py read
     "update_ids": [101, 102],
     "bodies": [{"update_id": 101, "message": {"text": "look at this"}},
                {"update_id": 102, "message": {"photo": []}}],
-   "placeholder_message_id": 12345,
+    "placeholder_message_id": 12345,
+    "thread_id": null,
+    "reply_to_id": 101,
+    "reply_header": "",
     "history": [{"role": "user", "text": "..."}]}
    ```
 
    `bodies` are the raw Telegram update dicts, one per id in
    `update_ids` and in the same order; answer them as one turn.
-   `history` is that chat's transcript before these updates — use it as
-   the conversation so far. Coalescing keeps consecutive updates from
-   one chat together when they share a `media_group_id`, or when a text
-   message is followed within 30 seconds by a photo or document with no
-   caption. Ack the whole task's `update_ids` in one call (step 6).
+   `history` is that conversation's transcript before these updates —
+   in a forum topic it holds only that topic's turns. Coalescing keeps
+   consecutive updates from one chat together when they share a
+   `media_group_id`, or when a text message is followed within 30
+   seconds by a photo or document with no caption. Ack the whole task's
+   `update_ids` in one call (step 6).
+
+   `thread_id` is the forum topic to answer in; `reply_to_id` is the
+   message to reply under. Both are **optional and often null** — a DM
+   has no `thread_id`, and a callback press has no `reply_to_id`. Add
+   `--thread-id <thread_id>` only when it is non-null, and
+   `--reply-to <reply_to_id>` only when it is non-null: the flags take
+   integers, so passing the literal `null` fails the command. Every
+   example below shows them; drop either one that is null. `reply_header`
+   is `to: @sender` plus a blank line when another bot sent the message:
+   prepend it to the answer so the other agent knows it is addressed to
+   it. Leave it out for human senders.
 
    `placeholder_message_id` is the arrival bubble ("⏳ Queued for
-   Muse...") the handler sent; its id is on the task. Edit it in place
-   as you work (step 4): into a step log for multi-step work, or
-   directly into the final reply for a plain answer. It is null when
-   the bubble send failed and for callback presses; send fresh then.
+   Muse...") the handler sent. It exists in private chats only: group
+   arrivals queue silently, so a group task always has null here. When
+   it is set, edit it in place as you work (step 4): into a step log for
+   multi-step work, or directly into the final reply for a plain
+   answer. It is also null when the bubble send failed and for callback
+   presses; send fresh then.
 
    Slash commands are handled inside `read` and never reach you, so
-   they cost no model tokens. `/new` and `/reset` clear the chat's
-   transcript and reply `Session reset. Context cleared.`; `/status`
-   replies with `mode:`, `queue:`, `flood:`, and `transcript:` lines;
-   `/help` lists the commands. The confirmation edits that command's
-   arrival bubble, so no "Queued" bubble is left behind. Those updates
-   are already acked and counted in `handled`, so `handled` is work
-   already done, not work to do. Updates from any chat other than the
-   owner are counted in `skipped`.
+   they cost no model tokens. `/new` and `/reset` clear the transcript
+   for that chat or topic and reply `Session reset. Context cleared.`;
+   `/status` replies with `mode:`, `queue:`, `flood:`, and
+   `transcript:` lines; `/help` lists the commands. The confirmation
+   edits that command's arrival bubble, so no "Queued" bubble is left
+   behind. Those updates are already acked and counted in `handled`, so
+   `handled` is work already done, not work to do. Updates from any
+   chat other than the owner or an allowed group are counted in
+   `skipped`.
 
 3. If `ok` is false, do nothing and stay silent. The failure counter
    in `state/poll-state.json` handles the switch to `getUpdates` after
@@ -88,10 +110,12 @@ python3 scripts/queue.py read
      leaves it on disk:
 
 ```bash
-python3 scripts/transcript.py append <chat_id> user "<text>"
+python3 scripts/transcript.py append <chat_id> user "<text>" --thread-id <thread_id>
 ```
 
-     Append one record per part of the task. When you download a file,
+     Pass `--thread-id` when the task has one; without it the record
+     lands in the room's transcript instead of the topic's, and for a
+     DM (no thread_id) leave the flag off. When you download a file,
      pass its path with `--media <path>` so the record points at the
      cached copy. The assistant turn is appended in step 6.
 
@@ -102,8 +126,7 @@ python3 scripts/transcript.py append <chat_id> user "<text>"
      seconds):
 
 ```bash
-python3 scripts/telegram.py typing-loop <chat_id> &
-TYPING_PID=$!
+python3 scripts/telegram.py typing-loop <chat_id> --thread-id <thread_id> &
 ```
 
      The loop stops itself after `--max-duration` (default 120
@@ -121,10 +144,8 @@ TYPING_PID=$!
      ends without a reply (an error, or a task you cannot answer),
      kill the loop and release the task so the next run retries it.
 
-   - Use the arrival bubble. The handler already sent "⏳ Queued for
-     Muse..." on arrival and its id is the task's
-     `placeholder_message_id`, so you do not send a new bubble:
-
+   - Use the arrival bubble when the task has one (private chats only —
+     group tasks have null and answer fresh):
 ```bash
 python3 scripts/telegram.py edit <chat_id> <message_id> "Working on it:
 
@@ -157,7 +178,8 @@ done"
 
    - If the task has text, answer it in your own voice, text only,
      concise and helpful. If it has several bodies, answer them as one
-     turn.
+     turn. Prepend `reply_header` when it is non-empty: an answer to
+     another bot opens with `to: @that_bot` and a blank line.
    - If it has a photo, take the largest size (last element) and
      download it:
      `python3 scripts/telegram.py download <file_id> <update_id>`
@@ -188,20 +210,25 @@ done"
 python3 scripts/telegram.py edit <chat_id> <message_id> <text>
 ```
 
-   When the work needed several steps, the bubble is already the step
-   log and stays as its own message — deliver the answer fresh:
+   When the work needed several steps, or the task has no arrival
+   bubble (a group task, or a callback press), the answer goes fresh —
+   with the task's topic and reply target so it lands where the message
+   was:
 
 ```bash
-python3 scripts/telegram.py send <chat_id> <text>
+python3 scripts/telegram.py send <chat_id> <text> --thread-id <thread_id> --reply-to <reply_to_id>
 ```
 
-   A plain answer longer than 4000 characters cannot be edited into the
-   bubble without hitting the same limit, so delete the bubble and send
-   it fresh (chunked, or as a document):
+   Add only the flags that are non-null: in a DM it is just
+   `python3 scripts/telegram.py send <chat_id> <text>`.
+
+   A plain answer longer than 4000 characters cannot be edited into a
+   bubble without hitting the same limit, so delete the bubble (when
+   there is one) and send it fresh (chunked, or as a document):
 
 ```bash
 python3 scripts/telegram.py delete <chat_id> <message_id>
-python3 scripts/telegram.py send <chat_id> <text>
+python3 scripts/telegram.py send <chat_id> <text> --thread-id <thread_id> --reply-to <reply_to_id>
 ```
 
    With `placeholder_message_id` null, always send fresh.
@@ -238,7 +265,7 @@ python3 scripts/telegram.py send <chat_id> <text>
 6. Record the assistant turn, then ack the task:
 
 ```bash
-python3 scripts/transcript.py append <chat_id> assistant "<reply text>"
+python3 scripts/transcript.py append <chat_id> assistant "<reply text>" --thread-id <thread_id>
 python3 scripts/queue.py ack <update_id>...
 ```
 

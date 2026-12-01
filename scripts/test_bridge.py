@@ -213,14 +213,21 @@ class OwnerTests(StateCase):
 
     def test_unknown_owner_rejects_everything(self):
         rows = [_message_row(1, 5, 100, text="hi")]
-        kept, skipped = queue_tool._apply_owner_filter(rows, None)
+        kept, skipped = queue_tool._apply_chat_filter(rows, None)
         self.assertEqual(kept, [])
         self.assertEqual(len(skipped), 1)
 
-    def test_non_owner_is_skipped(self):
+    def test_allowed_group_is_kept(self):
         rows = [_message_row(1, 5, 100, text="hi"),
                 _message_row(2, 6, 101, text="hi")]
-        kept, skipped = queue_tool._apply_owner_filter(rows, 6)
+        kept, skipped = queue_tool._apply_chat_filter(rows, 6, allowed_group_ids=[5])
+        self.assertEqual([r["update_id"] for r in kept], [1, 2])
+        self.assertEqual(skipped, [])
+
+    def test_unlisted_group_is_skipped(self):
+        rows = [_message_row(1, 5, 100, text="hi"),
+                _message_row(2, 6, 101, text="hi")]
+        kept, skipped = queue_tool._apply_chat_filter(rows, 6, allowed_group_ids=[99])
         self.assertEqual([r["update_id"] for r in kept], [2])
         self.assertEqual([r["update_id"] for r in skipped], [1])
 
@@ -235,16 +242,19 @@ class OwnerTests(StateCase):
 
 
 class ReadPipelineTests(StateCase):
-    def _read(self, bodies, owner):
+    def _read(self, bodies, owner, groups=(), state=None):
         rows = [{"update_id": b["update_id"], "body": json.dumps(b),
                  "placeholder_message_id": None} for b in bodies]
         rows[-1]["placeholder_message_id"] = 555
         acked = []
         with mock.patch.object(queue_tool, "_run", return_value={"rows": rows}), \
                 mock.patch.object(queue_tool, "_owner_chat_id", return_value=owner), \
+                mock.patch.object(queue_tool, "_allowed_group_ids",
+                                  return_value=None if groups is None else list(groups)), \
                 mock.patch.object(queue_tool, "_ack",
                                   side_effect=lambda state, app, ids, **kw: acked.extend(ids)):
-            out = queue_tool._serverless_read({"mode": "serverless"}, "app1")
+            out = queue_tool._serverless_read(
+                state or {"mode": "serverless"}, "app1")
         return out, acked
 
     def test_rejected_rows_are_deleted_not_reclaimed(self):
@@ -267,6 +277,19 @@ class ReadPipelineTests(StateCase):
         bodies = [{"update_id": 2, "message": {"chat": {"id": 7}, "date": 2, "text": "owner"}}]
         out, _ = self._read(bodies, owner=7)
         self.assertEqual(out["rows"][0]["placeholder_message_id"], 555)
+
+    def test_unknown_group_scope_keeps_rows_unacked(self):
+        bodies = [{"update_id": 1, "message": {"chat": {"id": -1001}, "date": 1, "text": "hi"}}]
+        out, acked = self._read(bodies, owner=7, groups=None)
+        self.assertEqual(acked, [])
+        self.assertEqual(out["skipped"], 1)
+        self.assertEqual(out["rows"], [])
+
+    def test_successful_read_resets_failures(self):
+        bodies = [{"update_id": 2, "message": {"chat": {"id": 7}, "date": 2, "text": "hi"}}]
+        state = {"mode": "serverless", "failures": 2}
+        self._read(bodies, owner=7, state=state)
+        self.assertEqual(state["failures"], 0)
 
 
 class CoalesceTests(StateCase):
@@ -339,9 +362,9 @@ class CommandTests(StateCase):
         with mock.patch.object(queue_tool, "_ack",
                                   side_effect=lambda state, app, ids, **kw: acked.extend(ids)), \
                 mock.patch.object(telegram, "send_message",
-                                  side_effect=lambda chat, text: sent.append((chat, text))):
+                                  side_effect=lambda chat, text, **kw: sent.append((chat, text))):
             remaining, handled = queue_tool._handle_commands(
-                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], 7)
+                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], {7})
         self.assertEqual(remaining, [])
         self.assertEqual(handled, 1)
         self.assertEqual(acked, [5])
@@ -355,9 +378,9 @@ class CommandTests(StateCase):
                 mock.patch.object(telegram, "edit_message_text",
                                   side_effect=lambda chat, mid, text: edited.append((chat, mid, text))), \
                 mock.patch.object(telegram, "send_message",
-                                  side_effect=lambda chat, text: sent.append((chat, text))):
+                                  side_effect=lambda chat, text, **kw: sent.append((chat, text))):
             queue_tool._handle_commands(
-                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], 7)
+                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], {7})
         self.assertEqual(edited, [(7, 555, queue_tool.HELP_TEXT)])
         self.assertEqual(sent, [])
 
@@ -368,10 +391,21 @@ class CommandTests(StateCase):
                 mock.patch.object(telegram, "edit_message_text",
                                   side_effect=RuntimeError("gone")), \
                 mock.patch.object(telegram, "send_message",
-                                  side_effect=lambda chat, text: sent.append((chat, text))):
+                                  side_effect=lambda chat, text, **kw: sent.append((chat, text))):
             queue_tool._handle_commands(
-                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], 7)
+                {"mode": "serverless", "owner_chat_id": 7}, "app1", [row], {7})
         self.assertEqual(sent, [(7, queue_tool.HELP_TEXT)])
+
+    def test_group_command_needs_allowlisted_chat(self):
+        row = _message_row(9, 55, 100, text="/help")
+        with mock.patch.object(queue_tool, "_ack") as ack, \
+                mock.patch.object(telegram, "send_message") as send:
+            remaining, handled = queue_tool._handle_commands(
+                {"mode": "serverless"}, "app1", [row], {7})
+        self.assertEqual(remaining, [row])
+        self.assertEqual(handled, 0)
+        ack.assert_not_called()
+        send.assert_not_called()
 
     def test_placeholder_can_be_edited(self):
         with mock.patch.object(
@@ -486,10 +520,11 @@ class TypingTests(StateCase):
     def test_typing_loop_stops_at_ttl(self):
         pulses = []
         with mock.patch.object(telegram, "send_chat_action",
-                               side_effect=lambda chat: pulses.append(chat)), \
+                               side_effect=lambda chat, **kw: pulses.append(chat)), \
                 contextlib.redirect_stdout(io.StringIO()):
             started = time.monotonic()
-            result = telegram.typing_loop(7, interval=0.01, max_duration=0.08)
+            result = telegram.typing_loop(7, interval=0.01, max_duration=0.08,
+                                          thread_id=99)
             elapsed = time.monotonic() - started
         self.assertTrue(result["ok"])
         self.assertLess(elapsed, 2.0)

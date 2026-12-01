@@ -6,9 +6,10 @@ The bridge has exactly two parts, and no third system.
 
 1. **Telegram Serverless (the front door).** JavaScript handlers run on
    Telegram's platform. They answer every update reactively: gate the
-   sender, send a typing pulse and an instant "⏳ Queued for Muse..."
-   bubble, write the update into the platform database, return. They
-   never wait for Muse and never hold state between calls.
+   sender, send a typing pulse (in the message's forum thread), send an
+   instant "⏳ Queued for Muse..." bubble in a DM only, write the update
+   into the platform database, return. They never wait for Muse and
+   never hold state between calls.
 2. **The poller (your machine).** A scheduled agent task runs once a
    minute. It claims the queue through `tgcloud run` (a lease, below),
    answers through the Bot API as a fresh message — preceded, when the
@@ -64,31 +65,44 @@ instead of waiting out the lease. `count` counts rows with `status !=
 Adding the `claimed_at` column is an ordinary migration: `npx tgcloud
 push`, then `npx tgcloud migrate` backfills the default.
 
-## The owner is deterministic
+## Who may be answered
 
 The owner chat is fixed, never guessed. `OWNER_CHAT_ID` in the
 environment wins; when it is unset, the poller reads the seeded
-`config.owner_chat_id` through the `settings` op. Updates from any
-other chat are skipped and counted in `skipped`. The old "first chat
-ever seen becomes the owner" behavior is gone: a stray first message
-can no longer claim the bot.
+`config.owner_chat_id` through the `settings` op. Allowed groups come
+from the seeded `config.allowed_group_ids`, cached in the poller state.
+A row is answerable when it comes from the owner or from an allowed
+group; every other chat is skipped and counted in `skipped`, and the
+rows are deleted so they cannot fill the read window. The old "first
+chat ever seen becomes the owner" behavior is gone: a stray first
+message can no longer claim the bot.
+
+In a group the handler is stricter still: the group must be allowlisted
+*and* the message must address the bot — an `@bot_username` mention
+(which also covers `/command@bot_username`) or a reply to one of the
+bot's own messages. The owner gets no bypass there; a bare message is
+not for the bot.
 
 ## Transcript and coalescing
 
-`scripts/transcript.py` keeps a bounded per-chat transcript at
-`state/transcripts/<chat_id>.jsonl`: one JSON record per turn, the
-last 100 kept. The cron procedure appends the user turn when a run
-starts and the assistant turn before acking, so the file on disk is
-the conversation the next run sees. `read` returns the last 15 records
-as `history` with each task — enough context without re-reading
-Telegram. Its CLI is `append <chat_id> <role> <text> [--media path ...]`,
-`get <chat_id> [--max-turns N]`, and `clear <chat_id>`.
+`scripts/transcript.py` keeps a bounded transcript per conversation at
+`state/transcripts/<chat_id>.jsonl`, or
+`state/transcripts/<chat_id>_<thread_id>.jsonl` for a forum topic: each
+topic is its own conversation and must not inherit the room's history.
+One JSON record per turn, the last 100 kept. The cron procedure appends
+the user turn when a run starts and the assistant turn before acking,
+so the file on disk is the conversation the next run sees. `read`
+returns the last 15 records as `history` with each task — enough
+context without re-reading Telegram. Its CLI is
+`append <chat_id> <role> <text> [--media path ...] [--thread-id N]`,
+`get <chat_id> [--max-turns N] [--thread-id N]`, and
+`clear <chat_id> [--thread-id N]`.
 
-Coalescing groups the bodies of one turn: consecutive updates from one
-chat stay together when they share a `media_group_id`, or when a text
-message is followed within 30 seconds by an uncaptioned photo or
-document. The task carries every id in `update_ids` so the run answers
-once and acks once.
+The task also carries the conversation's addressing: `thread_id` (the
+forum topic to answer in), `reply_to_id` (the message to reply under)
+and `reply_header`. `reply_header` is `to: @sender` plus a blank line
+when another bot sent the message, so a bot-to-bot answer opens with
+its recipient, and empty for a human.
 
 ## The outbound path
 
@@ -101,8 +115,14 @@ document with a caption capped at 1024 characters. These are bridge
 policy constants, not platform limits; the document fallback loses
 in-message formatting.
 
-`typing-loop` self-terminates after `--max-duration` (120 seconds by
-default), so an orphaned loop cannot pulse forever.
+`--thread-id` and `--reply-to` target a forum topic and the incoming
+message: `send`, `send-file`, `send-rich`, `typing` and `typing-loop`
+all accept them, and the poller passes the task's `thread_id` and
+`reply_to_id` so every part of an answer lands in the same topic. Both
+are optional and frequently null (a DM has no thread; a callback press
+has no reply target), so each flag is added only when its value is
+non-null. On a multi-part answer the reply target is used on the first
+part only.
 
 A Telegram 429 (or an `ok:false` envelope with `error_code:429`)
 records `flood_until = now + parameters.retry_after` (30 seconds when
@@ -115,12 +135,19 @@ releases the task and a later run delivers it.
 
 ## Arrival: the instant bubble
 
-The handler sends the placeholder bubble ("⏳ Queued for Muse...") on
-arrival, in well under a second, and stores its message id in the queue
-row as `placeholder_message_id`. That bubble closes the quiet poll gap:
-without it the user would see one ~5 s typing pulse and then silence
-until the next poller tick. It is a plain Bot API `sendMessage` from
-the handler — no daemon, no tunnel, no background watcher on the VM.
+In a private chat the handler sends the placeholder bubble
+("⏳ Queued for Muse...") on arrival, in well under a second, and
+stores its message id in the queue row as `placeholder_message_id`.
+That bubble closes the quiet poll gap: without it the user would see
+one ~5 s typing pulse and then silence until the next poller tick. It
+is a plain Bot API `sendMessage` from the handler — no daemon, no
+tunnel, no background watcher on the VM.
+
+In a group or supergroup the handler sends no bubble at all: admin bots
+in the room answer arrival bubbles, so group arrivals queue silently
+and the poller answers in the topic thread. Everything the handler does
+send carries `message_thread_id` when the update has one, so the typing
+pulse and any error notice land in the same thread as the message.
 
 The bubble is best-effort. If the send fails, the handler still queues
 the update with a NULL placeholder and the poller replies as a fresh
