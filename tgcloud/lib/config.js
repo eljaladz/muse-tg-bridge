@@ -10,3 +10,8 @@ export const ALLOWED_GROUP_IDS_KEY = 'allowed_group_ids';
 
 // How many pending updates one queue read returns.
 export const QUEUE_READ_LIMIT = 50;
+
+// How long a queue claim stays valid before another read may reclaim the
+// row. A poller turn slower than this can be answered twice (ack by id
+// still removes the row).
+export const QUEUE_LEASE_SECONDS = 300;

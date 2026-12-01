@@ -13,14 +13,15 @@ export async function insertUpdate(update, placeholderMessageId = null) {
   const ts = Math.floor(Date.now() / 1000);
   await db.run(
     'INSERT OR IGNORE INTO updates ' +
-      '(update_id, body, status, created_at, placeholder_message_id) ' +
-      'VALUES (:id, :body, :status, :ts, :ph)',
+      '(update_id, body, status, created_at, placeholder_message_id, claimed_at) ' +
+      'VALUES (:id, :body, :status, :ts, :ph, :claimed)',
     {
       ':id': update.update_id,
       ':body': JSON.stringify(update),
       ':status': 'pending',
       ':ts': ts,
       ':ph': placeholderMessageId,
+      ':claimed': 0,
     },
   );
 }

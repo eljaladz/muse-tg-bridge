@@ -9,9 +9,14 @@ send-message.py uses. Every command prints JSON.
 
 Commands:
   telegram.py send <chat_id> <text> [--parse-mode HTML|MarkdownV2]
-                                                send a text message; with
-                                                --parse-mode, Telegram renders
-                                                the supported HTML tags
+                                                send a message, picking the
+                                                delivery automatically: one
+                                                message up to 4000 chars,
+                                                numbered chunks up to 8 parts
+                                                and 32768 chars, otherwise a
+                                                .md document. --parse-mode
+                                                makes Telegram render the
+                                                supported HTML tags
                                                 (<b>, <i>, <code>, <pre>,
                                                 <a href>, <blockquote>,
                                                 <tg-spoiler>, ...) or
@@ -27,10 +32,12 @@ Commands:
                                                 plus optional media / is_rtl.
                                                 See docs/rich-messages.md.
   telegram.py typing <chat_id>                  send the typing action
-  telegram.py typing-loop <chat_id> [--interval 2]
+  telegram.py typing-loop <chat_id> [--interval 2] [--max-duration 120]
                                                 keep typing alive: send the typing
                                                 action every <interval> seconds
-                                                until killed (SIGTERM/SIGINT).
+                                                until killed (SIGTERM/SIGINT) or
+                                                --max-duration elapses, whichever
+                                                comes first.
                                                 This is the hermes-agent gateway
                                                 pattern: a long-lived worker
                                                 re-sends sendChatAction while the
@@ -50,14 +57,24 @@ Commands:
 import argparse
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tg_api  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 INCOMING = HERE.parent / "files" / "incoming"
+OUTGOING = HERE.parent / "files" / "outgoing"
+MAX_TEXT = 4000
+MAX_DOCUMENT = 32768
+MAX_CHUNKS = 8
+MAX_CAPTION = 1024
 
 
 def _token():
@@ -95,7 +112,30 @@ def _bot_url(prefix, method):
     return f"https://api.telegram.org/{prefix}{_surrogate()}/{method}"
 
 
+def _flood_remaining():
+    """Seconds left on the 429 flood cooldown (0.0 when clear)."""
+    return tg_api.check_flood_cooldown()["remaining"]
+
+
+def _retry_after(body_text):
+    """Retry-After seconds from a 429 body; 30.0 when absent or malformed."""
+    try:
+        return float(json.loads(body_text)["parameters"]["retry_after"])
+    except Exception:  # noqa: BLE001 - any bad body falls back to the default
+        return 30.0
+
+
+def _note_flood(retry_after):
+    """Persist the 429 cooldown, then raise the shared rate-limit error."""
+    tg_api.record_flood(retry_after)
+    raise RuntimeError(
+        f"Telegram API rate limited (429); cooling down {retry_after:.0f}s")
+
+
 def api(method, payload=None, timeout=30):
+    remaining = _flood_remaining()
+    if remaining > 0:
+        raise RuntimeError(f"flood cooldown active: {remaining:.0f}s remaining")
     url = _bot_url("bot", method)
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method="POST")
@@ -105,11 +145,16 @@ def api(method, payload=None, timeout=30):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Telegram API HTTP {e.code}: {e.read().decode()[:300]}")
+        body = e.read().decode()
+        if e.code == 429:
+            _note_flood(_retry_after(body))
+        raise RuntimeError(f"Telegram API HTTP {e.code}: {body[:300]}")
 
 
 def _check(result):
     if not result.get("ok"):
+        if result.get("error_code") == 429:
+            _note_flood(_retry_after(json.dumps(result)))
         raise RuntimeError(f"Telegram API error: {result}")
     return result["result"]
 
@@ -142,19 +187,19 @@ def send_chat_action(chat_id, action="typing"):
     return _check(api("sendChatAction", {"chat_id": chat_id, "action": action}))
 
 
-def typing_loop(chat_id, interval=2.0):
-    """Keep the typing indicator alive until killed.
+def typing_loop(chat_id, interval=2.0, max_duration=120.0):
+    """Keep the typing indicator alive until killed or the TTL expires.
 
     Telegram's typing action lasts about 5 seconds, so re-send it every
-    <interval> seconds (default 2, the hermes-agent gateway pace: its
-    _keep_typing task sends every 2 seconds, guarded by a per-chat
-    minimum interval). Stops cleanly on SIGTERM or SIGINT.
-    Prints one JSON line on start (pid, chat_id, interval) and one on
-    stop, so the caller can track it. Best-effort per pulse: a single
-    failed send is logged to stderr and the loop keeps going.
+    <interval> seconds (default 2, the hermes-agent gateway pace it
+    borrows). Stops cleanly on SIGTERM/SIGINT or once max_duration
+    seconds have passed, whichever comes first. Prints one JSON line on
+    start (pid, chat_id, interval, max_duration) and one on stop
+    (pulses, stopped_reason), so the caller can track it. Best-effort per
+    pulse: a single failed send — including a flood cooldown — is logged
+    to stderr and the loop keeps going.
     """
     import signal
-    import time
 
     stop = {"flag": False}
 
@@ -165,23 +210,33 @@ def typing_loop(chat_id, interval=2.0):
     signal.signal(signal.SIGINT, _stop)
     print(json.dumps({"ok": True, "command": "typing-loop",
                       "chat_id": chat_id, "interval": interval,
+                      "max_duration": max_duration,
                       "pid": os.getpid()}), flush=True)
+    start = time.monotonic()
     pulses = 0
-    while not stop["flag"]:
+    reason = "ttl"
+    while True:
+        if stop["flag"]:
+            reason = "signal"
+            break
+        if time.monotonic() - start >= max_duration:
+            break
         pulses += 1
         try:
             send_chat_action(chat_id)
         except Exception as e:  # noqa: BLE001 - one failed pulse must not kill the loop
             print(f"typing pulse failed: {e}", file=sys.stderr, flush=True)
-        # Sleep in small steps so a stop signal ends the loop promptly.
-        waited = 0.0
-        while waited < interval and not stop["flag"]:
+        # Sleep in small steps so a stop signal or the TTL ends it promptly.
+        deadline = time.monotonic() + interval
+        while not stop["flag"]:
+            now = time.monotonic()
+            if now >= deadline or now - start >= max_duration:
+                break
             time.sleep(0.25)
-            waited += 0.25
     print(json.dumps({"ok": True, "command": "typing-loop",
                       "chat_id": chat_id, "pulses": pulses,
-                      "stopped": True}), flush=True)
-    return {"ok": True, "pulses": pulses}
+                      "stopped_reason": reason, "stopped": True}), flush=True)
+    return {"ok": True, "pulses": pulses, "stopped_reason": reason}
 
 
 def delete_message(chat_id, message_id):
@@ -207,10 +262,16 @@ def download(file_id, update_id):
 
 def send_file(chat_id, kind, path, caption=None):
     import mimetypes
+    remaining = _flood_remaining()
+    if remaining > 0:
+        raise RuntimeError(f"flood cooldown active: {remaining:.0f}s remaining")
+    if caption:
+        caption = caption[:MAX_CAPTION]
     method = "sendPhoto" if kind == "photo" else "sendDocument"
     field = "photo" if kind == "photo" else "document"
     boundary = "----musetgbridge1234"
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     filename = Path(path).name
     mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
     body = b""
@@ -231,7 +292,140 @@ def send_file(chat_id, kind, path, caption=None):
         with urllib.request.urlopen(req, timeout=120) as resp:
             return _check(json.loads(resp.read().decode()))
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Telegram API HTTP {e.code}: {e.read().decode()[:300]}")
+        detail = e.read().decode()
+        if e.code == 429:
+            _note_flood(_retry_after(detail))
+        raise RuntimeError(f"Telegram API HTTP {e.code}: {detail[:300]}")
+
+
+_SIMPLE_TAGS = ("b", "i", "u", "s", "code", "pre", "blockquote", "a")
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z]+)([^>]*)>")
+
+
+def _tag_name(tag):
+    m = _TAG_RE.match(tag)
+    return m.group(2).lower() if m else None
+
+
+def _apply_tag(stack, match):
+    """Push an opening tag or pop back to its matching close."""
+    if match.group(2).lower() not in _SIMPLE_TAGS:
+        return
+    if not match.group(1):
+        stack.append(match.group(0))
+        return
+    name = match.group(2).lower()
+    for i in range(len(stack) - 1, -1, -1):
+        if _tag_name(stack[i]) == name:
+            del stack[i:]
+            break
+
+
+def _scan_tags(text, stack):
+    """Update the open-tag stack with every simple HTML tag in text."""
+    for m in _TAG_RE.finditer(text):
+        _apply_tag(stack, m)
+    return stack
+
+
+def _tag_overhead(text):
+    """Upper bound on chars needed to close and reopen tags at a split point."""
+    stack, widest = [], 0
+    for m in _TAG_RE.finditer(text):
+        _apply_tag(stack, m)
+        open_len = sum(len(t) for t in stack)
+        close_len = sum(len(f"</{_tag_name(t)}>") for t in stack)
+        widest = max(widest, open_len + close_len)
+    return widest
+
+
+def _hard_split(part, budget):
+    """Split one over-long paragraph at whitespace (or exactly) within budget."""
+    pieces = []
+    while len(part) > budget:
+        cut = max(part.rfind(c, 0, budget + 1) for c in " \n\t")
+        if cut <= 0:
+            cut = budget
+        pieces.append(part[:cut])
+        part = part[cut:].lstrip()
+    if part:
+        pieces.append(part)
+    return pieces
+
+
+def _pack(text, budget):
+    """Greedily pack paragraphs (hard-splitting long ones) into <= budget chunks."""
+    chunks, cur = [], ""
+    for para in text.split("\n\n"):
+        merged = f"{cur}\n\n{para}" if cur else para
+        if len(merged) <= budget:
+            cur = merged
+            continue
+        if cur:
+            chunks.append(cur)
+            cur = ""
+        if len(para) <= budget:
+            cur = para
+            continue
+        pieces = _hard_split(para, budget)
+        chunks.extend(pieces[:-1])
+        cur = pieces[-1]
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def chunk_text(text, limit=MAX_TEXT):
+    """Split text into <= limit chunks, rebalancing simple HTML tags.
+
+    Paragraphs are packed greedily; an over-long paragraph is hard-split
+    at whitespace. Each chunk is suffixed " (i/N)" and is wrapped with the
+    tags needed to reopen what the previous chunk left open and close what
+    it opened. A blob with no whitespace at all is returned whole so the
+    caller can fall back to a document.
+    """
+    if len(text) <= limit:
+        return [text]
+    if not any(c.isspace() for c in text):
+        return [text]
+    overhead = _tag_overhead(text)
+    reserve = len(" (00/00)")
+    while True:
+        budget = limit - reserve - overhead
+        if budget < 1:
+            return [text]
+        chunks = _pack(text, budget)
+        need = len(f" ({len(chunks)}/{len(chunks)})")
+        if need <= reserve:
+            break
+        reserve = need
+    out, stack, n = [], [], len(chunks)
+    for i, body in enumerate(chunks, 1):
+        prefix = "".join(stack)
+        end = _scan_tags(body, stack)
+        close = "".join(f"</{_tag_name(t)}>" for t in reversed(end))
+        out.append(f"{prefix}{body}{close} ({i}/{n})")
+        stack = end
+    return out
+
+
+def send_smart(chat_id, text, parse_mode=None):
+    """Send text as one message, numbered chunks, or a .md document."""
+    if len(text) <= MAX_TEXT:
+        return {"ok": True, "method": "message",
+                "message": send_message(chat_id, text, parse_mode)}
+    chunks = chunk_text(text)
+    if (len(text) <= MAX_DOCUMENT and len(chunks) <= MAX_CHUNKS
+            and all(len(c) <= MAX_TEXT for c in chunks)):
+        messages = [send_message(chat_id, c, parse_mode) for c in chunks]
+        return {"ok": True, "method": "chunks", "count": len(chunks),
+                "messages": messages}
+    OUTGOING.mkdir(parents=True, exist_ok=True)
+    path = OUTGOING / f"{int(time.time())}_reply.md"
+    path.write_text(text, encoding="utf-8")
+    result = send_file(chat_id, "document", str(path), text[:MAX_CAPTION])
+    return {"ok": True, "method": "document", "path": str(path),
+            "message": result}
 
 
 def get_updates(offset=None):
@@ -249,6 +443,7 @@ def main():
     parser.add_argument("rest", nargs="*")
     parser.add_argument("--offset", type=int, default=None)
     parser.add_argument("--interval", type=float, default=2.0)
+    parser.add_argument("--max-duration", type=float, default=120.0)
     parser.add_argument("--parse-mode", choices=["HTML", "MarkdownV2"],
                         default=None)
     args = parser.parse_args()
@@ -256,7 +451,7 @@ def main():
 
     try:
         if args.command == "send":
-            print(json.dumps(send_message(int(r[0]), r[1], args.parse_mode)))
+            print(json.dumps(send_smart(int(r[0]), r[1], args.parse_mode)))
         elif args.command == "edit":
             print(json.dumps(edit_message_text(int(r[0]), int(r[1]), r[2],
                                              args.parse_mode)))
@@ -267,7 +462,8 @@ def main():
         elif args.command == "typing":
             print(json.dumps(send_chat_action(int(r[0]))))
         elif args.command == "typing-loop":
-            typing_loop(int(r[0]), interval=args.interval)
+            typing_loop(int(r[0]), interval=args.interval,
+                        max_duration=args.max_duration)
         elif args.command == "delete":
             print(json.dumps(delete_message(int(r[0]), int(r[1]))))
         elif args.command == "download":

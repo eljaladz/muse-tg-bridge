@@ -6,39 +6,55 @@ Reads pending updates from the Serverless database queue (through
 failed three times in a row, switches to plain `getUpdates` polling
 until the platform recovers. State lives in state/poll-state.json.
 
-The owner chat is locked on first sight: the first chat id ever seen
-becomes the owner, and updates from any other chat are skipped.
+The owner chat is deterministic: the `OWNER_CHAT_ID` environment
+variable when it is a chat id, otherwise the owner_chat_id seeded in
+the Serverless settings. It is never guessed from message traffic.
+
+A serverless `read` also claims its rows: they are marked `processing`
+for a five-minute lease and are not returned again until the lease
+expires or they are released. Slash commands and album coalescing are
+handled here, so the agent only ever sees owner tasks.
 
 Commands:
-  queue.py read            print pending updates as JSON
+  queue.py read            claim and print tasks as JSON
   queue.py ack <id>...     mark updates done (delete rows, or advance the offset)
+  queue.py release <id>... put claimed rows back immediately (serverless)
   queue.py count           pending count
   queue.py mode            current mode and state
 """
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tg_api  # noqa: E402
 import telegram  # noqa: E402
+import transcript  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-STATE_PATH = HERE.parent / "state" / "poll-state.json"
 MAX_FAILURES = 3
 MAX_REPLIED = 5000
+HISTORY_TURNS = 15
+
+DEFAULT_STATE = {"mode": "serverless", "failures": 0, "offset": 0,
+                 "owner_chat_id": None, "replied": [], "flood_until": 0}
+
+HELP_TEXT = ("Commands:\n"
+             "/new or /reset - clear the transcript for this chat\n"
+             "/status - show bridge status\n"
+             "/help - show this message\n"
+             "Any other message goes to Muse.")
 
 
 def _load_state():
-    if STATE_PATH.is_file():
-        return json.loads(STATE_PATH.read_text())
-    return {"mode": "serverless", "failures": 0, "offset": 0,
-            "owner_chat_id": None, "replied": []}
+    state = dict(DEFAULT_STATE)
+    state.update(tg_api.load_poll_state())
+    return state
 
 
 def _save_state(state):
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, indent=2) + "\n")
+    return tg_api.update_poll_state(state)
 
 
 def _chat_id_of(update):
@@ -53,20 +69,47 @@ def _chat_id_of(update):
     return None
 
 
-def _apply_owner_lock(state, rows):
-    """Keep only rows from the owner chat; lock the owner on first sight."""
-    kept, skipped = [], 0
+def _message_of(body):
+    return body.get("message") or {}
+
+
+def _msg_date(msg):
+    return int(msg.get("date") or 0)
+
+
+def _media_kind(msg):
+    if msg.get("photo"):
+        return "photo"
+    if msg.get("document"):
+        return "document"
+    return None
+
+
+def _is_command(text):
+    return bool(text) and text.strip().startswith("/")
+
+
+def _command_of(text):
+    """The handled command in text, or None. Bare commands only."""
+    if not _is_command(text):
+        return None
+    parts = text.strip().split()
+    if len(parts) != 1:
+        return None
+    token = parts[0].lower().split("@", 1)[0]
+    if token in ("/new", "/reset", "/status", "/help"):
+        return token[1:]
+    return None
+
+
+def _apply_owner_filter(rows, owner_id):
+    """Keep only rows from the owner chat; an unknown owner keeps nothing."""
+    kept, skipped = [], []
     for row in rows:
-        chat_id = _chat_id_of(row["body"])
-        if chat_id is None:
-            skipped += 1
-            continue
-        if state["owner_chat_id"] is None:
-            state["owner_chat_id"] = chat_id
-        if chat_id != state["owner_chat_id"]:
-            skipped += 1
-            continue
-        kept.append(row)
+        if owner_id is not None and _chat_id_of(row["body"]) == owner_id:
+            kept.append(row)
+        else:
+            skipped.append(row)
     return kept, skipped
 
 
@@ -83,27 +126,194 @@ def _unwrap(result):
     return payload
 
 
-def _serverless_read(state, app_id):
-    result = tg_api.call(app_id, "POST", "/run", {
+def _run(app_id, args):
+    return _unwrap(tg_api.call(app_id, "POST", "/run", {
         "module": "endpoints/queue",
         "sources": tg_api.scan_modules(),
-        "args": {"op": "read"},
+        "args": args,
         "ctx": {},
-    })
-    payload = _unwrap(result)
+    }))
+
+
+def _serverless_settings(app_id):
+    """The seeded runtime settings, or None when the lookup fails."""
+    try:
+        payload = _run(app_id, {"op": "settings"})
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _owner_chat_id(app_id, state):
+    """Resolve the owner chat once and cache it; never guess."""
+    env = os.environ.get("OWNER_CHAT_ID", "").strip()
+    if env:
+        try:
+            owner = int(env)
+        except ValueError:
+            owner = None
+        if owner is not None:
+            if state.get("owner_chat_id") != owner:
+                state["owner_chat_id"] = owner
+                _save_state(state)
+            return owner
+    cached = state.get("owner_chat_id")
+    if cached is not None:
+        return cached
+    if state.get("mode") == "serverless":
+        payload = _serverless_settings(app_id)
+        if payload and payload.get("owner_chat_id") is not None:
+            try:
+                owner = int(payload["owner_chat_id"])
+            except (TypeError, ValueError):
+                return None
+            state["owner_chat_id"] = owner
+            _save_state(state)
+            return owner
+    return None
+
+
+def _ack(state, app_id, ids, defer_getupdates=False):
+    """Internal non-printing ack; cmd_ack and command handling share it.
+
+    Serverless deletes the rows. In getupdates mode an ack advances the
+    offset, unless defer_getupdates is set: a command ack must not move
+    the offset past still-unprocessed lower ids, so the caller advances
+    it only once the rest of the batch is settled.
+    """
+    ids = [int(i) for i in ids]
+    if state["mode"] == "serverless":
+        payload = _run(app_id, {"op": "ack", "ids": ids})
+    elif defer_getupdates:
+        payload = {"ok": True, "op": "ack", "deferred": True}
+    else:
+        state["offset"] = max(ids) + 1
+        payload = {"ok": True, "op": "ack", "offset": state["offset"]}
+    replied = list(state.get("replied", []))
+    replied.extend(ids)
+    state["replied"] = replied[-MAX_REPLIED:]
+    _save_state(state)
+    return payload
+
+
+def _dedup_replied(state, app_id, rows):
+    """Delete rows already answered in an earlier run; keep the rest."""
+    seen = set(state.get("replied", []))
+    fresh, dups = [], []
+    for row in rows:
+        (dups if row["update_id"] in seen else fresh).append(row)
+    if dups:
+        _ack(state, app_id, [r["update_id"] for r in dups])
+    return fresh, dups
+
+
+def _coalesce(rows):
+    """Group owner rows into tasks; rows are already command-free."""
+    tasks = []
+    current = None
+    last_msg = None
+    for row in rows:
+        body = row["body"]
+        msg = _message_of(body)
+        chat_id = _chat_id_of(body)
+        if (current is not None and chat_id == current["chat_id"]
+                and _joins(msg, last_msg)):
+            current["update_ids"].append(row["update_id"])
+            current["bodies"].append(body)
+            if current["placeholder_message_id"] is None:
+                current["placeholder_message_id"] = row.get("placeholder_message_id")
+        else:
+            current = {
+                "chat_id": chat_id,
+                "update_ids": [row["update_id"]],
+                "bodies": [body],
+                "placeholder_message_id": row.get("placeholder_message_id"),
+                # read before the new turns are recorded: the context as it
+                # stood when the update arrived
+                "history": transcript.get_history(chat_id, HISTORY_TURNS),
+            }
+            tasks.append(current)
+        last_msg = msg
+    return tasks
+
+
+def _joins(msg, last_msg):
+    """Whether msg continues the open task whose last row was last_msg."""
+    group = msg.get("media_group_id")
+    if group is not None and group == last_msg.get("media_group_id"):
+        return True
+    return bool(last_msg.get("text") and _media_kind(msg)
+                and not msg.get("caption")
+                and 0 <= _msg_date(msg) - _msg_date(last_msg) <= 30)
+
+
+def _status_text(state, app_id, chat_id):
+    if state["mode"] == "serverless":
+        queued = _run(app_id, {"op": "count"}).get("rows")
+    else:
+        queued = len(telegram.get_updates(offset=state.get("offset") or None))
+    flood = tg_api.check_flood_cooldown()
+    flood_line = (f"flood: cooling {round(flood['remaining'])}s"
+                  if flood.get("cooling") else "flood: clear")
+    entries = len(transcript.get_history(chat_id, 1000))
+    return "\n".join([
+        f"mode: {state['mode']}",
+        f"queue: {queued}",
+        flood_line,
+        f"transcript: {entries} entries",
+    ])
+
+
+def _run_command(state, app_id, chat_id, cmd):
+    if cmd in ("new", "reset"):
+        transcript.clear_history(chat_id)
+        telegram.send_message(chat_id, "Session reset. Context cleared.")
+    elif cmd == "status":
+        telegram.send_message(chat_id, _status_text(state, app_id, chat_id))
+    else:  # help
+        telegram.send_message(chat_id, HELP_TEXT)
+
+
+def _handle_commands(state, app_id, rows):
+    """Run slash commands; return (remaining rows, acked command count)."""
+    remaining, handled = [], 0
+    for row in rows:
+        body = row["body"]
+        chat_id = _chat_id_of(body)
+        cmd = (_command_of(_message_of(body).get("text"))
+               if chat_id == state.get("owner_chat_id") else None)
+        if cmd is None:
+            remaining.append(row)
+            continue
+        try:
+            _run_command(state, app_id, chat_id, cmd)
+            _ack(state, app_id, [row["update_id"]],
+                 defer_getupdates=(state["mode"] != "serverless"))
+            handled += 1
+        except Exception:
+            # leave it unacked: the lease reclaims it, or the offset stays
+            remaining.append(row)
+    return remaining, handled
+
+
+def _serverless_read(state, app_id):
     rows = []
-    for r in payload.get("rows", []):
-        body = json.loads(r["body"])
+    for r in _run(app_id, {"op": "read"}).get("rows", []):
         # placeholder_message_id is the status bubble the handler sent
         # on arrival: edit it in place into a step log as work progresses
         # (see docs/cron-task.md). NULL for callback presses and rows
         # queued before the bubble; reply fresh then.
-        rows.append({"update_id": r["update_id"], "body": body,
+        rows.append({"update_id": r["update_id"], "body": json.loads(r["body"]),
                      "placeholder_message_id": r.get("placeholder_message_id")})
-    kept, skipped = _apply_owner_lock(state, rows)
+    owner_id = _owner_chat_id(app_id, state)
+    kept, skipped = _apply_owner_filter(rows, owner_id)
+    fresh, _dups = _dedup_replied(state, app_id, kept)
+    remaining, handled = _handle_commands(state, app_id, fresh)
+    tasks = _coalesce(remaining)
     state["failures"] = 0
     _save_state(state)
-    return {"ok": True, "mode": "serverless", "rows": kept, "skipped": skipped,
+    return {"ok": True, "mode": "serverless", "rows": tasks,
+            "skipped": len(skipped), "handled": handled,
             "max_update_id": max((r["update_id"] for r in rows), default=None)}
 
 
@@ -111,20 +321,25 @@ def _getupdates_read(state):
     updates = telegram.get_updates(offset=state.get("offset") or None)
     rows = [{"update_id": u["update_id"], "body": u,
              "placeholder_message_id": None} for u in updates]
-    kept, skipped = _apply_owner_lock(state, rows)
+    owner_id = _owner_chat_id(None, state)
+    kept, skipped = _apply_owner_filter(rows, owner_id)
+    remaining, handled = _handle_commands(state, None, kept)
+    tasks = _coalesce(remaining)
+    # An offset confirms everything at or below it, so it can only move
+    # once no task is left for the agent: with work pending, the agent's
+    # own ack moves it past the whole batch. A handled command may thus
+    # re-run if the agent dies mid-run; that is idempotent and safe.
+    if rows and not tasks:
+        state["offset"] = max(r["update_id"] for r in rows) + 1
     _save_state(state)
-    return {"ok": True, "mode": "getupdates", "rows": kept, "skipped": skipped,
+    return {"ok": True, "mode": "getupdates", "rows": tasks,
+            "skipped": len(skipped), "handled": handled,
             "max_update_id": max((r["update_id"] for r in rows), default=None)}
 
 
 def _serverless_probe(app_id):
     try:
-        tg_api.call(app_id, "POST", "/run", {
-            "module": "endpoints/queue",
-            "sources": tg_api.scan_modules(),
-            "args": {"op": "count"},
-            "ctx": {},
-        })
+        _run(app_id, {"op": "count"})
         return True
     except Exception:
         return False
@@ -173,38 +388,23 @@ def cmd_read(app_id):
 
 
 def cmd_ack(app_id, ids):
+    print(json.dumps(_ack(_load_state(), app_id, ids)))
+
+
+def cmd_release(app_id, ids):
     state = _load_state()
-    ids = [int(i) for i in ids]
     if state["mode"] == "serverless":
-        result = tg_api.call(app_id, "POST", "/run", {
-            "module": "endpoints/queue",
-            "sources": tg_api.scan_modules(),
-            "args": {"op": "ack", "ids": ids},
-            "ctx": {},
-        })
-        # /run wraps the endpoint's return value under two "result" keys.
-        print(json.dumps(_unwrap(result)))
+        print(json.dumps(_run(app_id, {"op": "release",
+                                       "ids": [int(i) for i in ids]})))
     else:
-        state["offset"] = max(ids) + 1
-        _save_state(state)
-        print(json.dumps({"ok": True, "op": "ack", "offset": state["offset"]}))
-    replied = state.get("replied", [])
-    replied.extend(ids)
-    state["replied"] = replied[-MAX_REPLIED:]
-    _save_state(state)
+        # getupdates mode has no lease: the offset is the only ack.
+        print(json.dumps({"ok": True, "op": "release", "released": 0}))
 
 
 def cmd_count(app_id):
     state = _load_state()
     if state["mode"] == "serverless":
-        result = tg_api.call(app_id, "POST", "/run", {
-            "module": "endpoints/queue",
-            "sources": tg_api.scan_modules(),
-            "args": {"op": "count"},
-            "ctx": {},
-        })
-        # /run wraps the endpoint's return value under two "result" keys.
-        print(json.dumps(_unwrap(result)))
+        print(json.dumps(_run(app_id, {"op": "count"})))
     else:
         updates = telegram.get_updates(offset=state.get("offset") or None)
         print(json.dumps({"ok": True, "mode": "getupdates",
@@ -212,7 +412,8 @@ def cmd_count(app_id):
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("read", "ack", "count", "mode"):
+    if len(sys.argv) < 2 or sys.argv[1] not in (
+            "read", "ack", "release", "count", "mode"):
         print(__doc__, file=sys.stderr)
         sys.exit(2)
     app_id = tg_api._app_id(None)
@@ -225,6 +426,11 @@ def main():
                 print("ack needs at least one update id", file=sys.stderr)
                 sys.exit(2)
             cmd_ack(app_id, sys.argv[2:])
+        elif cmd == "release":
+            if len(sys.argv) < 3:
+                print("release needs at least one update id", file=sys.stderr)
+                sys.exit(2)
+            cmd_release(app_id, sys.argv[2:])
         elif cmd == "count":
             cmd_count(app_id)
         elif cmd == "mode":

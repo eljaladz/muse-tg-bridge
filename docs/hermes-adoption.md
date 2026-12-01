@@ -23,7 +23,7 @@ ones that do not.
 | Media cached to disk first | `telegram.py download` saves the file locally before the agent reads it. Bot API limits: 20 MB down, 50 MB up. |
 | Inline keyboards with short callback prefixes | `callback_query` is answered first (exactly once), then queued. The poller answers presses from the same queue. |
 | Per-topic sessions | The poller treats each chat (DM or group) as its own session; group gates keep topics apart. |
-| Home channel | The owner's DM is the home channel: the owner lock in `state/poll-state.json` means only the owner's chat is ever answered. |
+| Home channel | The owner's DM is the home channel: the deterministic owner (`OWNER_CHAT_ID` or seeded `config.owner_chat_id`) means only the owner's chat is answered. |
 
 ## Skipped (and why)
 

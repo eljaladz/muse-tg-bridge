@@ -7,7 +7,9 @@ node_modules/
 __pycache__/
 *.pyc
 
-# Poller runtime state (queue mirrors, replied ids, fallback flags).
+# Poller runtime state (queue mirrors, replied ids, fallback flags) and
+# files/ (runtime inbound media + outgoing documents).
+files/
 state/
 queue/
 *.jsonl

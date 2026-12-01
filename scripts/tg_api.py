@@ -33,6 +33,8 @@ import argparse
 import json
 import os
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -40,6 +42,60 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent
 STATE_DIR = HERE.parent / "state" / "tgcloud-deploy"
+POLL_STATE_PATH = HERE.parent / "state" / "poll-state.json"
+
+
+# --- shared poller state (queue.py and telegram.py) -------------------------
+#
+# state/poll-state.json has two writers in separate processes: the poller
+# (queue.py) and the outbound helpers (telegram.py, including a background
+# typing-loop). Every write re-reads the file and merges, then swaps the
+# file in atomically, so a flood write cannot clobber the poller's mode or
+# offset and vice versa.
+
+def load_poll_state(path=None):
+    p = Path(path) if path else POLL_STATE_PATH
+    if p.is_file():
+        try:
+            return json.loads(p.read_text())
+        except (OSError, ValueError):
+            return {}
+    return {}
+
+
+def update_poll_state(patch, path=None):
+    p = Path(path) if path else POLL_STATE_PATH
+    state = load_poll_state(p)
+    state.update(patch or {})
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(state, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return state
+
+
+def check_flood_cooldown(state=None, now=None):
+    """How long outbound Telegram calls must stay quiet."""
+    now = time.time() if now is None else now
+    state = state if state is not None else load_poll_state()
+    until = float(state.get("flood_until") or 0)
+    remaining = until - now
+    return {"cooling": remaining > 0, "remaining": max(0.0, remaining), "until": until}
+
+
+def record_flood(retry_after, now=None):
+    """Persist a Telegram 429 cooldown so every process sees it."""
+    now = time.time() if now is None else now
+    return update_poll_state({"flood_until": now + float(retry_after)})
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

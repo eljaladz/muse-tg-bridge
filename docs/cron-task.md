@@ -19,68 +19,115 @@ export TGCLOUD_APP_ID='app<id>'
    back to the Secure Vault (`custom.telegram`, `custom.tgcloud`).
    `TGCLOUD_APP_ID` is public and must always be exported.
 
+   `OWNER_CHAT_ID` is optional. Set it to the owner's numeric chat id
+   and the poller listens to that chat only. When it is unset, the
+   poller reads the seeded `config.owner_chat_id` from the platform
+   database. Either way the owner is fixed before the run starts; it is
+   never guessed from whichever chat arrived first.
+
 2. Read the queue:
 
 ```bash
 python3 scripts/queue.py read
 ```
 
-   The output is JSON: `{ok, mode, rows, skipped, max_update_id}`.
-   Each row is `{update_id, body, placeholder_message_id}`.
+   `read` is also the claim step. In one operation it takes the pending
+   rows and any `processing` rows whose lease has run out
+   (`claimed_at < now - 300`), marks them `processing`, sets
+   `claimed_at` to now, and returns them. The lease is
+   `QUEUE_LEASE_SECONDS` in `tgcloud/lib/config.js` (300 seconds). A
+   run that dies without acking loses its claim when the lease expires;
+   the next `read` reclaims the rows. Acking is by update id, so a late
+   ack from a reclaimed run is harmless: it deletes rows that are
+   already gone.
+
+   The output is JSON: `{ok, mode, rows, skipped, handled,
+   max_update_id}`. Each element of `rows` is one coalesced task:
+
+   ```json
+   {"chat_id": 12345,
+    "update_ids": [101, 102],
+    "bodies": [{"update_id": 101, "message": {"text": "look at this"}},
+               {"update_id": 102, "message": {"photo": []}}],
+    "placeholder_message_id": null,
+    "history": [{"role": "user", "text": "..."}]}
+   ```
+
+   `bodies` are the raw Telegram update dicts, one per id in
+   `update_ids` and in the same order; answer them as one turn.
+   `history` is that chat's transcript before these updates — use it as
+   the conversation so far. Coalescing keeps consecutive updates from
+   one chat together when they share a `media_group_id`, or when a text
+   message is followed within 30 seconds by a photo or document with no
+   caption. Ack the whole task's `update_ids` in one call (step 6).
+
    `placeholder_message_id` is the status bubble id when one exists:
    rows queued before the arrival bubble was removed may still carry
-   one — edit it in place as you work (step 4) and turn it into the
-   reply (step 5). It is null for callback presses and for ordinary
-   message rows; reply fresh then. The owner chat is already locked
-   (first chat ever seen); rows from any other chat are skipped and
-   counted in `skipped`.
+   one — edit it in place as you work (step 4) instead of sending a new
+   bubble. It is null for callback presses and for ordinary message
+   rows; reply fresh then.
+
+   Slash commands are handled inside `read` and never reach you, so
+   they cost no model tokens. `/new` and `/reset` clear the chat's
+   transcript and reply `Session reset. Context cleared.`; `/status`
+   replies with `mode:`, `queue:`, `flood:`, and `transcript:` lines;
+   `/help` lists the commands. Those updates are already acked and
+   counted in `handled`, so `handled` is work already done, not work to
+   do. Updates from any chat other than the owner are counted in
+   `skipped`.
 
 3. If `ok` is false, do nothing and stay silent. The failure counter
    in `state/poll-state.json` handles the switch to `getUpdates` after
    three failures. Report in the main chat only if something fails
    repeatedly (Serverless unreachable, send failing, webhook broken).
 
-4. For each unreplied row from the owner chat, in order:
-   - Before starting the typing loop, sweep for stale loops left by
-     earlier runs: list them with `pgrep -f 'telegram.py typing-loop'`;
-     for each PID, check its age with `ps -o etimes= -p <pid>`; kill
-     (SIGTERM) only those older than 180 seconds, then confirm with a
-     second `pgrep` that none older than 180 seconds remain. Never use
-     `pkill -f` with a bare pattern (it can match the shell running
-     the check itself). This sweep exists because a loop whose parent
-     run ended abnormally (for example an exec output-drain timeout)
-     keeps pulsing every 2 seconds forever — that was the cause of the
-     typing pulse appearing after a reply had already arrived.
+4. For each task, in order:
+
+   - Record the user turn before you start working, so a crash still
+     leaves it on disk:
+
+```bash
+python3 scripts/transcript.py append <chat_id> user "<text>"
+```
+
+     Append one record per part of the task. When you download a file,
+     pass its path with `--media <path>` so the record points at the
+     cached copy. The assistant turn is appended in step 6.
+
    - Start the typing loop in the background as soon as you begin
-     working on the reply (this is the hermes-agent gateway pattern:
-     a long-lived worker re-sends the typing action while the agent
-     thinks and uses tools, because one typing pulse lasts only
-     ~5 seconds):
+     working on the reply (this is the hermes-agent gateway pattern: a
+     long-lived worker re-sends the typing action while the agent
+     thinks and uses tools, because one typing pulse lasts only ~5
+     seconds):
 
 ```bash
 python3 scripts/telegram.py typing-loop <chat_id> &
 TYPING_PID=$!
 ```
 
-     Kill it (`kill $TYPING_PID`) right before delivering the reply
-     in step 5 — and then wait about 5 seconds before delivering. A
+     The loop stops itself after `--max-duration` (default 120
+     seconds), so it cannot pulse forever even if the run is killed
+     abnormally — an orphan from a crashed run dies within two
+     minutes, and no manual PID sweep is needed. If a turn legitimately
+     runs longer than two minutes, start the loop again.
+
+     Kill it (`kill $TYPING_PID`) right before delivering the reply in
+     step 5 — and then wait about 5 seconds before delivering. A
      typing pulse lives ~5 s from when it was sent, so sending
      immediately after the kill can leave a pulse that outlives the
      reply: the user sees "typing…" after the message has already
      arrived. The settle lets the last pulse expire first. If the run
-     ends without a reply (an error, or a row you cannot answer), kill
-     the loop and leave the row un-acked so the next run retries it.
-     Never leave a typing loop running after the run ends: it sends a
-     pulse every 2 seconds forever.
-   - A status bubble is only for work that needs tool calls or
-     several steps. A plain reply needs none: send it fresh in step
-     5 and skip this bullet. When the reply does need several steps,
-     send the bubble first, then edit it at milestones into a running
-     step log — one line per real step — so the tool calls are visible
-     in the chat (this is the hermes-agent `accumulate` pattern: one
-     bubble, edited in place). If the row already has a
-     `placeholder_message_id`, edit that bubble instead of sending a
-     new one:
+     ends without a reply (an error, or a task you cannot answer),
+     kill the loop and release the task so the next run retries it.
+
+   - A status bubble is only for work that needs tool calls or several
+     steps. A plain reply needs none: send it fresh in step 5 and skip
+     this bullet. When the reply does need several steps, send the
+     bubble first, then edit it at milestones into a running step log —
+     one line per real step — so the tool calls are visible in the chat
+     (this is the hermes-agent `accumulate` pattern: one bubble, edited
+     in place). If the task carries a `placeholder_message_id`, edit
+     that bubble instead of sending a new one:
 
 ```bash
 python3 scripts/telegram.py send <chat_id> "Processing..."
@@ -97,8 +144,8 @@ done"
 ```
 
      The bubble is the activity log, not the answer: it stays as its
-     own message, and the answer arrives as a second, fresh message
-     in step 5. Step lines use the form `<verb>: <detail>` —
+     own message, and the answer arrives as a second, fresh message in
+     step 5. Step lines use the form `<verb>: <detail>` —
      `web_search: <url>`, `run: <command>`, `edit: <file>`,
      `read: <file>` — and the log ends with `done` when the work is
      finished. `send` prints the sent message, including its
@@ -107,25 +154,26 @@ done"
      composing). All bubble text is English, plain text with unicode
      symbols only — no emoji. Never edit the bubble to text identical
      to what it already says — Telegram rejects a no-op edit.
-   - If the update has `message.text`, answer it in your own voice,
-     text only, concise and helpful.
-   - If it has `message.photo`, take the largest size (last element)
-     and download it:
+
+   - If the task has text, answer it in your own voice, text only,
+     concise and helpful. If it has several bodies, answer them as one
+     turn.
+   - If it has a photo, take the largest size (last element) and
+     download it:
      `python3 scripts/telegram.py download <file_id> <update_id>`
      It saves to `files/incoming/` and prints the local path. Read the
      image yourself and reply about what is in it, including any
      caption as the user's message. If the download fails (over the
      20 MB bot download limit, or a Telegram error), say so plainly
      instead of guessing what the image shows.
-   - If it has `message.document`, download it the same way, read it if
-     it is a type you can read (text, PDF, image, spreadsheet) and reply
+   - If it has a document, download it the same way, read it if it is
+     a type you can read (text, PDF, image, spreadsheet) and reply
      about its contents; if you cannot read the type, say what the file
      is (name and size) and that you cannot open that type yet.
-   - If it has `message.video`, `message.animation`, `message.voice`,
-     or `message.audio`, download it the same way when it is under
-     20 MB and describe what you can (for video/animation, read a frame
-     if you can; for voice/audio, say you cannot listen to audio yet
-     and ask for text instead).
+   - If it has a video, animation, voice, or audio, download it the
+     same way when it is under 20 MB and describe what you can (for
+     video/animation, read a frame if you can; for voice/audio, say you
+     cannot listen to audio yet and ask for text instead).
    - If it has no text and no file you can handle, reply once saying
      what you received and what works best.
    - If it is a `callback_query`, answer the press: the press was
@@ -140,6 +188,22 @@ done"
 python3 scripts/telegram.py send <chat_id> <text>
 ```
 
+   `send` picks the delivery form by length: up to 4000 characters go
+   as one message; 4001–32768 characters are split paragraph-aware
+   into chunks of at most 4000, each suffixed ` (i/N)`; above 32768
+   characters, or more than 8 chunks, the text is written to
+   `files/outgoing/<unix_ts>_reply.md` and sent as a document with a
+   caption capped at 1024 characters. Those numbers are bridge policy,
+   not Telegram guarantees. The document fallback loses in-message
+   formatting — say so if the user asked for formatting.
+
+   While a Telegram 429 cooldown is active, every outbound call
+   (message, edit, typing pulse, document upload) is refused locally
+   with a log line instead of reaching Telegram. If `send` reports a
+   refusal, do not retry it in a loop: kill the typing loop, release
+   the task (step 6), and let a later run answer when the cooldown has
+   expired.
+
    Rich replies: use `--parse-mode HTML` (bold, code, links,
    blockquotes) for a formatted answer, or
    `python3 scripts/telegram.py send-rich <chat_id> rich.json` for a
@@ -152,15 +216,35 @@ python3 scripts/telegram.py send <chat_id> <text>
    with `python3 scripts/telegram.py delete <chat_id>
    <message_id>`.
 
-6. After a reply is sent successfully, ack the update:
+6. Record the assistant turn, then ack the task:
 
 ```bash
+python3 scripts/transcript.py append <chat_id> assistant "<reply text>"
 python3 scripts/queue.py ack <update_id>...
 ```
 
-   Ack even when you could not read a file, once you have replied
-   about that. Acknowledge only after replying: an un-acked row is
-   re-read on the next run.
+   Ack every id in the task's `update_ids`, in one call — not one id at
+   a time. The command prints `acked` with the number of rows actually
+   deleted. Ack only after the reply is delivered: an un-acked,
+   un-released task is reclaimed after its 300-second lease and
+   answered again.
+
+   If the run fails before the reply is delivered — a network error, a
+   send refused during a flood cooldown, the platform briefly down —
+   do not ack. Release the task instead:
+
+```bash
+python3 scripts/queue.py release <update_id>...
+```
+
+   `release` resets the rows to `pending` with `claimed_at = 0`, so the
+   next run retries immediately instead of waiting out the lease. A
+   released task is answered again, so only release work you did not
+   deliver.
+
+   If the reply went out but `transcript.py append` failed, ack anyway
+   and note the gap in the run log: losing one transcript record is
+   better than answering the user twice.
 
 7. Sending files back: when you have a file on this machine to send to
    the owner, use:
@@ -170,6 +254,15 @@ python3 scripts/queue.py ack <update_id>...
 
 ## Rules
 
+- Deploying the lease is `npx tgcloud push`, then `npx tgcloud
+  migrate`. Adding the `claimed_at` column is a safe migration that
+  backfills its default; `push` alone deploys the endpoint but leaves
+  the column absent, so always run `migrate`.
+- A row left in `processing` by a crashed run is not stuck: the next
+  `read` reclaims it after the 300-second lease. Never reset the table
+  by hand.
+- The lease is a feature of the serverless queue. In `getupdates` mode
+  an ack advances the stored offset instead.
 - Never print or log a secret (bot token, CLI access token).
 - Never call `setWebhook` directly while Serverless is deployed; the
   platform owns the webhook. The fallback path in `queue.py` is the
