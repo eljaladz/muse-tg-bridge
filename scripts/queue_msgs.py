@@ -45,6 +45,34 @@ def sender_id(msg):
     return (msg.get("from") or {}).get("id")
 
 
+def sender_is_bot(msg):
+    """Whether the sender is a bot account."""
+    return bool((msg.get("from") or {}).get("is_bot"))
+
+
+def sender_role(msg, owner_id, trusted):
+    """Which rule admits a message: `owner`, `trusted_bot`, `bot_relay`, `guest`.
+
+    One decision point, so the poller's authority fields cannot disagree
+    with each other. `owner_id` and `trusted` are the resolved values;
+    `None` means unresolved, and an unresolved rule admits nobody — the
+    owner id is never guessed, and the allowlist vouches for bots only.
+    """
+    sid = sender_id(msg)
+    if owner_id is not None and sid == owner_id:
+        return "owner"
+    if not sender_is_bot(msg):
+        return "guest"
+    if trusted is not None and sid in trusted:
+        return "trusted_bot"
+    return "bot_relay"
+
+
+def role_is_trusted(role):
+    """Whether a role carries owner-equivalent authority."""
+    return role in ("owner", "trusted_bot")
+
+
 def reply_header(msg):
     """`to: @bot` prefix when another bot sent the message, else ''.
 

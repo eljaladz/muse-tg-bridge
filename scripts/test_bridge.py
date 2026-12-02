@@ -242,7 +242,7 @@ class OwnerTests(StateCase):
 
 
 class ReadPipelineTests(StateCase):
-    def _read(self, bodies, owner, groups=(), state=None):
+    def _read(self, bodies, owner, groups=(), state=None, trusted=()):
         rows = [{"update_id": b["update_id"], "body": json.dumps(b),
                  "placeholder_message_id": None} for b in bodies]
         rows[-1]["placeholder_message_id"] = 555
@@ -251,6 +251,8 @@ class ReadPipelineTests(StateCase):
                 mock.patch.object(queue_tool, "_owner_chat_id", return_value=owner), \
                 mock.patch.object(queue_tool, "_allowed_group_ids",
                                   return_value=None if groups is None else list(groups)), \
+                mock.patch.object(queue_tool, "_trusted_sender_ids",
+                                  return_value=list(trusted)), \
                 mock.patch.object(queue_tool, "_ack",
                                   side_effect=lambda state, app, ids, **kw: acked.extend(ids)):
             out = queue_tool._serverless_read(

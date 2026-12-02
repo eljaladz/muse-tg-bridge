@@ -43,7 +43,10 @@ from queue_msgs import (  # noqa: E402
     message_of as _message_of,
     msg_date as _msg_date,
     reply_header as _reply_header,
+    role_is_trusted as _role_is_trusted,
     sender_id as _sender_id,
+    sender_is_bot as _sender_is_bot,
+    sender_role as _sender_role,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -247,14 +250,14 @@ def _dedup_replied(state, app_id, rows):
 
 
 
-def _coalesce(rows, trusted=None):
+def _coalesce(rows, owner_id=None, trusted=None):
     """Group allowed rows into tasks; rows are already command-free.
 
-    `trusted` is the resolved trusted-sender list. Each task carries the
-    sender's id and whether the operator allowlist grants it owner
-    authority (see docs/cron-task.md); an unresolved list grants nothing.
+    `owner_id` and `trusted` are the resolved values; each task carries
+    the sender's id, whether it is a bot, and the single role that admits
+    it (`queue_msgs.sender_role`), so the runbook never has to guess
+    authority from a bare id. Unresolved values admit nobody.
     """
-    allowed_trust = set(trusted or ())
     tasks = []
     current = None
     last_msg = None
@@ -276,6 +279,7 @@ def _coalesce(rows, trusted=None):
         else:
             sender = msg.get("from") or {}
             sender_id = sender.get("id")
+            role = _sender_role(msg, owner_id, trusted)
             current = {
                 "chat_id": chat_id,
                 "update_ids": [row["update_id"]],
@@ -285,10 +289,9 @@ def _coalesce(rows, trusted=None):
                 "reply_to_id": msg.get("message_id"),
                 "reply_header": _reply_header(msg),
                 "sender_id": sender_id if sender_id is not None else None,
-                # the allowlist exists to vouch for bot peers; a human
-                # sender never gains operator parity through it
-                "sender_trusted": bool(
-                    sender.get("is_bot") and sender_id in allowed_trust),
+                "sender_is_bot": _sender_is_bot(msg),
+                "sender_role": role,
+                "sender_trusted": _role_is_trusted(role),
                 # read before the new turns are recorded: the context as it
                 # stood when the update arrived, for this topic alone
                 "history": transcript.get_history(
@@ -418,7 +421,8 @@ def _serverless_read(state, app_id):
         _ack(state, app_id, [r["update_id"] for r in skipped])
     fresh, _dups = _dedup_replied(state, app_id, kept)
     remaining, handled = _handle_commands(state, app_id, fresh, allowed_chats)
-    tasks = _coalesce(remaining, _trusted_sender_ids(app_id, state, load))
+    tasks = _coalesce(remaining, owner_id,
+                      _trusted_sender_ids(app_id, state, load))
     state["failures"] = 0
     _save_state(state)
     return {"ok": True, "mode": "serverless", "rows": tasks,
@@ -435,7 +439,8 @@ def _getupdates_read(state):
     allowed_chats = _scope(owner_id, _allowed_group_ids(None, state, load))
     kept, skipped = _apply_chat_filter(rows, owner_id, allowed_chats)
     remaining, handled = _handle_commands(state, None, kept, allowed_chats)
-    tasks = _coalesce(remaining, _trusted_sender_ids(None, state, load))
+    tasks = _coalesce(remaining, owner_id,
+                      _trusted_sender_ids(None, state, load))
     # An offset confirms everything at or below it, so it can only move
     # once no task is left for the agent: with work pending, the agent's
     # own ack moves it past the whole batch. A handled command may thus

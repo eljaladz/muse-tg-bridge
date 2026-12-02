@@ -96,42 +96,68 @@ class ResolveTests(Case):
                 queue_tool._trusted_sender_ids("app1", {"mode": "serverless"}))
 
 
-class TaskTrustTests(Case):
-    def _task(self, sender, trusted):
-        return queue_tool._coalesce([_row(1, -1001, sender)], trusted)[0]
+class TaskRoleTests(Case):
+    def _task(self, sender, owner_id=OWNER, trusted=()):
+        trusted = None if trusted is None else list(trusted)
+        return queue_tool._coalesce([_row(1, -1001, sender)], owner_id,
+                                    trusted)[0]
 
-    def test_listed_bot_sender_is_trusted(self):
-        task = self._task(_bot(BOT_PEER), [BOT_PEER, 902])
-        self.assertEqual(task["sender_id"], BOT_PEER)
+    def test_owner_dm_is_the_owner_role(self):
+        task = self._task({"id": OWNER, "username": "owner"}, trusted=[BOT_PEER])
+        self.assertEqual(task["sender_role"], "owner")
+        self.assertTrue(task["sender_trusted"])
+        self.assertFalse(task["sender_is_bot"])
+
+    def test_owner_in_a_group_is_the_owner_role(self):
+        # chat id differs from the sender id; the role compares from.id
+        row = _row(1, -1001, {"id": OWNER, "username": "owner"})
+        task = queue_tool._coalesce([row], OWNER, [])[0]
+        self.assertEqual(task["chat_id"], -1001)
+        self.assertEqual(task["sender_role"], "owner")
         self.assertTrue(task["sender_trusted"])
 
-    def test_unlisted_bot_sender_is_not_trusted(self):
-        task = self._task(_bot(STRANGER_BOT), [BOT_PEER])
-        self.assertEqual(task["sender_id"], STRANGER_BOT)
-        self.assertFalse(task["sender_trusted"])
-
-    def test_owner_is_not_marked_trusted(self):
-        # Owner authority is a separate path; the allowlist is only a
-        # peer list, so the owner must not appear trusted through it.
-        task = self._task({"id": OWNER, "username": "owner"}, [BOT_PEER])
-        self.assertEqual(task["sender_id"], OWNER)
-        self.assertFalse(task["sender_trusted"])
-
-    def test_human_sender_is_never_trusted(self):
-        task = self._task({"id": 777, "username": "human"}, [777])
-        self.assertEqual(task["sender_id"], 777)
-        self.assertFalse(task["sender_trusted"])
-
-    def test_unknown_allowlist_trusts_nobody(self):
-        task = self._task(_bot(BOT_PEER), None)
+    def test_listed_bot_is_trusted_bot(self):
+        task = self._task(_bot(BOT_PEER), trusted=[BOT_PEER])
         self.assertEqual(task["sender_id"], BOT_PEER)
+        self.assertEqual(task["sender_role"], "trusted_bot")
+        self.assertTrue(task["sender_trusted"])
+        self.assertTrue(task["sender_is_bot"])
+
+    def test_unlisted_bot_is_a_relay(self):
+        task = self._task(_bot(STRANGER_BOT), trusted=[BOT_PEER])
+        self.assertEqual(task["sender_role"], "bot_relay")
+        self.assertFalse(task["sender_trusted"])
+        self.assertTrue(task["sender_is_bot"])
+
+    def test_human_non_owner_is_a_guest(self):
+        task = self._task({"id": 777, "username": "human"})
+        self.assertEqual(task["sender_role"], "guest")
+        self.assertFalse(task["sender_trusted"])
+
+    def test_human_listed_in_trusted_ids_stays_a_guest(self):
+        # the allowlist vouches for bots only
+        task = self._task({"id": 777, "username": "human"}, trusted=[777])
+        self.assertEqual(task["sender_role"], "guest")
+        self.assertFalse(task["sender_trusted"])
+
+    def test_unresolved_owner_never_yields_the_owner_role(self):
+        human = self._task({"id": OWNER, "username": "owner"}, owner_id=None)
+        self.assertEqual(human["sender_role"], "guest")
+        self.assertFalse(human["sender_trusted"])
+        bot = self._task(_bot(BOT_PEER), owner_id=None, trusted=[BOT_PEER])
+        self.assertEqual(bot["sender_role"], "trusted_bot")
+
+    def test_unresolved_trusted_list_admits_no_bot(self):
+        task = self._task(_bot(BOT_PEER), trusted=None)
+        self.assertEqual(task["sender_role"], "bot_relay")
         self.assertFalse(task["sender_trusted"])
 
     def test_senderless_message_yields_null_sender(self):
         row = _row(1, -1001, {})
         row["body"]["message"].pop("from")
-        task = queue_tool._coalesce([row], [BOT_PEER])[0]
+        task = queue_tool._coalesce([row], OWNER, [BOT_PEER])[0]
         self.assertIsNone(task["sender_id"])
+        self.assertEqual(task["sender_role"], "guest")
         self.assertFalse(task["sender_trusted"])
 
     def test_senders_do_not_share_a_task(self):
@@ -142,26 +168,41 @@ class TaskTrustTests(Case):
         rows[2]["body"]["message"].pop("text")
         rows[2]["body"]["message"]["photo"] = [{"file_id": "p"}]
         rows[2]["body"]["message"]["date"] = 105
-        tasks = queue_tool._coalesce(rows, [BOT_PEER])
+        tasks = queue_tool._coalesce(rows, OWNER, [BOT_PEER])
         self.assertEqual(len(tasks), 2)
+        self.assertEqual([t["sender_role"] for t in tasks],
+                         ["trusted_bot", "guest"])
         self.assertEqual([t["sender_trusted"] for t in tasks], [True, False])
 
 
 class ReadPathTests(Case):
-    def test_serverless_read_marks_the_sender(self):
+    def _read(self, sender, owner_id=OWNER, trusted=(BOT_PEER,)):
         rows = [{"update_id": 1,
-                 "body": json.dumps(_row(1, -1001, _bot(BOT_PEER))["body"]),
+                 "body": json.dumps(_row(1, -1001, sender)["body"]),
                  "placeholder_message_id": None}]
         state = {"mode": "serverless"}
         with mock.patch.object(queue_tool, "_run", return_value={"rows": rows}), \
-                mock.patch.object(queue_tool, "_owner_chat_id", return_value=OWNER), \
-                mock.patch.object(queue_tool, "_serverless_settings",
-                                  return_value={"allowed_group_ids": [-1001],
-                                                "trusted_sender_ids": [BOT_PEER]}), \
+                mock.patch.object(queue_tool, "_owner_chat_id",
+                                  return_value=owner_id), \
+                mock.patch.object(queue_tool, "_allowed_group_ids",
+                                  return_value=[-1001]), \
+                mock.patch.object(queue_tool, "_trusted_sender_ids",
+                                  return_value=list(trusted)), \
                 mock.patch.object(queue_tool, "_save_state"):
-            out = queue_tool._serverless_read(state, "app1")
-        self.assertTrue(out["rows"][0]["sender_trusted"])
-        self.assertEqual(out["rows"][0]["sender_id"], BOT_PEER)
+            return queue_tool._serverless_read(state, "app1")["rows"][0]
+
+    def test_serverless_read_marks_a_listed_bot(self):
+        task = self._read(_bot(BOT_PEER))
+        self.assertEqual(task["sender_role"], "trusted_bot")
+        self.assertTrue(task["sender_trusted"])
+        self.assertTrue(task["sender_is_bot"])
+        self.assertEqual(task["sender_id"], BOT_PEER)
+
+    def test_serverless_read_marks_the_owner(self):
+        # the owner is the bug being fixed: a DM from them is authorized
+        task = self._read({"id": OWNER, "username": "owner"})
+        self.assertEqual(task["sender_role"], "owner")
+        self.assertTrue(task["sender_trusted"])
 
 
 if __name__ == "__main__":

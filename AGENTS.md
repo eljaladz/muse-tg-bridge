@@ -86,8 +86,10 @@ module `handlers/message`.
   `OWNER_CHAT_ID` in the environment, else the seeded
   `config.owner_chat_id`; allowed groups come from
   `config.allowed_group_ids`, and `config.trusted_sender_ids` lists bot
-  senders granted owner-equivalent authority (`sender_trusted` on the
-  task; operator parity per `docs/cron-task.md`). If the serverless path
+  senders granted owner-equivalent authority. Each task carries
+  `sender_role` (`owner` | `trusted_bot` | `bot_relay` | `guest`) with
+  `sender_trusted` as its roll-up; operator parity per
+  `docs/cron-task.md`. If the serverless path
   fails three times in a row, it switches to `getUpdates` polling and
   back when the platform recovers (see `docs/architecture.md`). Rich
   replies use `--parse-mode HTML` or `send-rich` (see

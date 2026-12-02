@@ -91,14 +91,14 @@ not for the bot.
 ## Trusted senders
 
 `config.trusted_sender_ids` lists sender ids the operator grants
-owner-equivalent authority. Tasks carry `sender_id` and
-`sender_trusted`; the poller resolves the list each run exactly like the
-group allowlist (last known value on a settings failure, unknown when
-there is no cache). A task is one sender, so a mixed burst never mixes
-trust. Trust is only ever read from that list — never inferred from
-`is_bot`, a username, or the wording of a message. The owner's own
-messages are not listed: owner authority runs through the owner-chat
-path, and `sender_trusted` is false for them. What the flag permits is
+owner-equivalent authority. Every task carries `sender_id`,
+`sender_is_bot`, and a single `sender_role` resolved in one place
+(`queue_msgs.sender_role`): `owner` when `from.id` equals the resolved
+owner id, `trusted_bot` for a listed bot, `bot_relay` for an unlisted
+bot, and `guest` for any other human. `sender_trusted` is only the
+roll-up of the two trusted roles. An unresolved owner id or allowlist
+grants nobody that role — never "first sender seen". A task is one
+sender, so a mixed burst never mixes authority. What the role permits is
 the runbook's rule; see `docs/cron-task.md`, "Operator parity".
 
 ## Group auto-discovery
