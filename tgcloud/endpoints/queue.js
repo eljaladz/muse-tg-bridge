@@ -7,8 +7,8 @@
 //                                 (status='processing', claimed_at=now) in one statement
 //   { op: 'ack', ids: [...] }  -> { acked: n }
 //   { op: 'release', ids: [...] } -> { released: n }
-//   { op: 'count' }            -> { rows: n }   pending + processing
-//   { op: 'settings' }         -> { owner_chat_id, bot_username, allowed_group_ids }
+//   { op: 'settings' }         -> { owner_chat_id, bot_username,
+//                                   allowed_group_ids, trusted_sender_ids }
 import { EndpointError } from 'sdk';
 import db from 'sdk/db';
 import { QUEUE_READ_LIMIT, QUEUE_LEASE_SECONDS } from '../lib/config.js';
@@ -75,22 +75,25 @@ export default async function (args, ctx) {
     for (const r of rows) {
       values[r.key] = r.value;
     }
-    let groups = [];
-    if (values.allowed_group_ids) {
+    const numArray = (raw) => {
+      if (!raw) return [];
       try {
-        const parsed = JSON.parse(values.allowed_group_ids);
-        if (Array.isArray(parsed)) groups = parsed;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed)
+          ? parsed.map(Number).filter(Number.isFinite) : [];
       } catch (e) {
-        console.warn('allowed_group_ids is not valid JSON', e);
+        console.warn('config value is not valid JSON', e);
+        return [];
       }
-    }
+    };
     const owner = values.owner_chat_id ? Number(values.owner_chat_id) : null;
     return {
       ok: true,
       op: 'settings',
       owner_chat_id: Number.isFinite(owner) ? owner : null,
       bot_username: values.bot_username || null,
-      allowed_group_ids: groups,
+      allowed_group_ids: numArray(values.allowed_group_ids),
+      trusted_sender_ids: numArray(values.trusted_sender_ids),
     };
   }
   throw new Error('unknown op');

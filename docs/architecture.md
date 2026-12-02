@@ -68,8 +68,8 @@ id and idempotent, so a late ack from the first run is harmless.
 `claimed_at = 0`, so a transient failure is retried on the next tick
 instead of waiting out the lease. `count` counts rows with `status !=
 'completed'` (pending plus processing). `settings` returns
-`owner_chat_id`, `bot_username`, and `allowed_group_ids` from the
-`config` table.
+`owner_chat_id`, `bot_username`, `allowed_group_ids`, and
+`trusted_sender_ids` from the `config` table.
 
 ## Who may be answered
 
@@ -87,6 +87,19 @@ In a group the handler is stricter still: the group must be allowlisted
 (which also covers `/command@bot_username`) or a reply to one of the
 bot's own messages. The owner gets no bypass there; a bare message is
 not for the bot.
+
+## Trusted senders
+
+`config.trusted_sender_ids` lists sender ids the operator grants
+owner-equivalent authority. Tasks carry `sender_id` and
+`sender_trusted`; the poller resolves the list each run exactly like the
+group allowlist (last known value on a settings failure, unknown when
+there is no cache). A task is one sender, so a mixed burst never mixes
+trust. Trust is only ever read from that list — never inferred from
+`is_bot`, a username, or the wording of a message. The owner's own
+messages are not listed: owner authority runs through the owner-chat
+path, and `sender_trusted` is false for them. What the flag permits is
+the runbook's rule; see `docs/cron-task.md`, "Operator parity".
 
 ## Group auto-discovery
 

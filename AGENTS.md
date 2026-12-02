@@ -58,10 +58,12 @@ module `handlers/message`.
   `placeholder_message_id`) into the `updates` table, return. Never put
   a secret in deployed code; runtime settings live in the `config`
   table, seeded once with `scripts/seed.py`.
-- **Poller side (`scripts/queue.py`, `scripts/telegram.py`,
-  `scripts/transcript.py`):** runs once a minute as a scheduled agent
-  task (see `docs/cron-task.md`). `queue.py read` claims pending rows
-  through `tgcloud run` (`endpoints/queue`) for a 300 s lease and
+- **Poller side (`scripts/queue.py`, `scripts/queue_msgs.py`,
+  `scripts/telegram.py`, `scripts/transcript.py`):** runs once a minute
+  as a scheduled agent task (see `docs/cron-task.md`);
+  `queue_msgs.py` holds the pure readers over a raw update (chat id,
+  sender, date, command). `queue.py read` claims pending rows through
+  `tgcloud run` (`endpoints/queue`) for a 300 s lease and
   returns coalesced tasks plus that conversation's transcript; `/new`,
   `/reset`, `/status`, `/help` are handled there, before the model ever
   sees them. A task carries `thread_id`, `reply_to_id`, and
@@ -83,10 +85,13 @@ module `handlers/message`.
   flood cooldown that blocks all outbound calls. The owner is fixed:
   `OWNER_CHAT_ID` in the environment, else the seeded
   `config.owner_chat_id`; allowed groups come from
-  `config.allowed_group_ids`. If the serverless path fails three times
-  in a row, it switches to `getUpdates` polling and back when the
-  platform recovers (see `docs/architecture.md`). Rich replies use
-  `--parse-mode HTML` or `send-rich` (see `docs/rich-messages.md`).
+  `config.allowed_group_ids`, and `config.trusted_sender_ids` lists bot
+  senders granted owner-equivalent authority (`sender_trusted` on the
+  task; operator parity per `docs/cron-task.md`). If the serverless path
+  fails three times in a row, it switches to `getUpdates` polling and
+  back when the platform recovers (see `docs/architecture.md`). Rich
+  replies use `--parse-mode HTML` or `send-rich` (see
+  `docs/rich-messages.md`).
 
 ## Deploy & migrate workflow
 

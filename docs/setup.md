@@ -65,10 +65,21 @@ To pre-empt discovery or to remove a group by hand, seed explicitly:
 
 ```bash
 python3 scripts/seed.py --owner-chat-id <id> --bot-username <name> \
-    --group-ids '[<group chat id>, ...]'
+    --group-ids '[<group chat id>, ...]' \
+    --trusted-sender-ids '[<sender id>, ...]'
 ```
 
-Re-running `seed.py` overwrites the settings. It never prints them.
+`--trusted-sender-ids` is optional and defaults to an empty list. It
+names bot senders that may give Muse operator-equivalent instructions
+(`git pull`, tests, deploys) through a relay — see "Operator parity" in
+`docs/cron-task.md`. Leave it empty unless you are deliberately running
+such a peer: a listed sender acts with the owner's authority.
+
+Re-running `seed.py` overwrites the settings, and every key is written
+on each run: a re-seed without `--trusted-sender-ids` (or
+`--group-ids`) clears that list, revoking operator trust and any
+auto-enrolled groups. Pass the values again, or re-add them afterwards.
+It never prints them.
 
 ## 5. Schedule the poller
 

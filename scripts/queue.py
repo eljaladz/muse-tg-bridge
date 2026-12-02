@@ -36,6 +36,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tg_api  # noqa: E402
 import telegram  # noqa: E402
 import transcript  # noqa: E402
+from queue_msgs import (  # noqa: E402
+    chat_id_of as _chat_id_of,
+    command_of as _command_of,
+    media_kind as _media_kind,
+    message_of as _message_of,
+    msg_date as _msg_date,
+    reply_header as _reply_header,
+    sender_id as _sender_id,
+)
 
 HERE = Path(__file__).resolve().parent
 MAX_FAILURES = 3
@@ -44,7 +53,7 @@ HISTORY_TURNS = 15
 
 DEFAULT_STATE = {"mode": "serverless", "failures": 0, "offset": 0,
                  "owner_chat_id": None, "allowed_group_ids": None,
-                 "replied": [], "flood_until": 0}
+                 "trusted_sender_ids": None, "replied": [], "flood_until": 0}
 
 HELP_TEXT = ("Commands:\n"
              "/new or /reset - clear the transcript for this chat\n"
@@ -62,50 +71,6 @@ def _load_state():
 def _save_state(state):
     return tg_api.update_poll_state(state)
 
-
-def _chat_id_of(update):
-    msg = update.get("message") or {}
-    if msg.get("chat", {}).get("id"):
-        return msg["chat"]["id"]
-    query = update.get("callback_query") or {}
-    if query.get("message", {}).get("chat", {}).get("id"):
-        return query["message"]["chat"]["id"]
-    if query.get("from", {}).get("id"):
-        return query["from"]["id"]
-    return None
-
-
-def _message_of(body):
-    return body.get("message") or {}
-
-
-def _msg_date(msg):
-    return int(msg.get("date") or 0)
-
-
-def _media_kind(msg):
-    if msg.get("photo"):
-        return "photo"
-    if msg.get("document"):
-        return "document"
-    return None
-
-
-def _is_command(text):
-    return bool(text) and text.strip().startswith("/")
-
-
-def _command_of(text):
-    """The handled command in text, or None. Bare commands only."""
-    if not _is_command(text):
-        return None
-    parts = text.strip().split()
-    if len(parts) != 1:
-        return None
-    token = parts[0].lower().split("@", 1)[0]
-    if token in ("/new", "/reset", "/status", "/help"):
-        return token[1:]
-    return None
 
 
 def _scope(owner_id, allowed_group_ids=()):
@@ -156,7 +121,24 @@ def _serverless_settings(app_id):
     return payload if isinstance(payload, dict) else None
 
 
-def _owner_chat_id(app_id, state):
+def _settings_loader(app_id):
+    """A lazy fetch of the serverless settings payload, called once per run.
+
+    Owner, groups, and trusted senders must come from one snapshot rather
+    than three separate reads, and each read re-uploads the module
+    sources, so one fetch per run is also three round trips cheaper.
+    """
+    box = {}
+
+    def load():
+        if "payload" not in box:
+            box["payload"] = _serverless_settings(app_id)
+        return box["payload"]
+
+    return load
+
+
+def _owner_chat_id(app_id, state, load=None):
     """Resolve the owner chat once and cache it; never guess."""
     env = os.environ.get("OWNER_CHAT_ID", "").strip()
     if env:
@@ -173,7 +155,7 @@ def _owner_chat_id(app_id, state):
     if cached is not None:
         return cached
     if state.get("mode") == "serverless":
-        payload = _serverless_settings(app_id)
+        payload = (load or (lambda: _serverless_settings(app_id)))()
         if payload and payload.get("owner_chat_id") is not None:
             try:
                 owner = int(payload["owner_chat_id"])
@@ -185,37 +167,48 @@ def _owner_chat_id(app_id, state):
     return None
 
 
-def _allowed_group_ids(app_id, state):
-    """Group chats the bot answers in; None when the scope is unknown.
+def _resolve_ids(app_id, state, state_key, payload_key, load=None):
+    """A numeric id list from serverless settings; None when unknown.
 
-    Re-queried every run, because the bot auto-enrolls groups (see
-    tgcloud/handlers/my_chat_member.js): a group added a moment ago must be
-    answered on the next poll, without a restart. A transient settings
-    failure falls back to the last known list, and only when there is no
-    cached list at all is the scope unknown — that must not look like an
-    empty allowlist, which would delete every group row on sight.
+    Re-queried every run, because both lists change while the bot runs
+    (groups auto-enroll, see tgcloud/handlers/my_chat_member.js). A
+    transient settings failure falls back to the last known list, and only
+    with no cached list at all is the value unknown — an unknown scope
+    must not be mistaken for an empty one.
     """
-    cached = state.get("allowed_group_ids")
+    cached = state.get(state_key)
     known = [int(i) for i in cached] if isinstance(cached, list) else None
     if state.get("mode") != "serverless":
         # No settings endpoint on this path (getUpdates talks to Telegram
         # directly), so the last list cached by a serverless run is the only
-        # scope available. Last-known beats unknown here: a None scope would
-        # skip every group row, and the offset advance at the end of the
-        # batch would drop those rows for good.
+        # value available. Last-known beats unknown here: an unknown chat
+        # scope would skip every group row, and the offset advance at the
+        # end of the batch would drop those rows for good.
         return known
-    payload = _serverless_settings(app_id)
-    raw = payload.get("allowed_group_ids") if payload else None
+    payload = (load or (lambda: _serverless_settings(app_id)))()
+    raw = payload.get(payload_key) if payload else None
     if raw is not None:
         try:
-            groups = [int(i) for i in raw]
+            values = [int(i) for i in raw]
         except (TypeError, ValueError):
-            groups = None
-        if groups is not None:
-            state["allowed_group_ids"] = groups
+            values = None
+        if values is not None:
+            state[state_key] = values
             _save_state(state)
-            return groups
+            return values
     return known
+
+
+def _allowed_group_ids(app_id, state, load=None):
+    """Group chats the bot answers in; None when the scope is unknown."""
+    return _resolve_ids(app_id, state, "allowed_group_ids",
+                        "allowed_group_ids", load)
+
+
+def _trusted_sender_ids(app_id, state, load=None):
+    """Senders with owner-equivalent authority; None when unknown."""
+    return _resolve_ids(app_id, state, "trusted_sender_ids",
+                        "trusted_sender_ids", load)
 
 
 def _ack(state, app_id, ids, defer_getupdates=False):
@@ -252,21 +245,16 @@ def _dedup_replied(state, app_id, rows):
     return fresh, dups
 
 
-def _reply_header(msg):
-    """`to: @bot` prefix when another bot sent the message, else ''.
 
-    Bot-to-bot protocol: an answer to a bot opens with the recipient so
-    the other agent knows the message is addressed to it.
+
+def _coalesce(rows, trusted=None):
+    """Group allowed rows into tasks; rows are already command-free.
+
+    `trusted` is the resolved trusted-sender list. Each task carries the
+    sender's id and whether the operator allowlist grants it owner
+    authority (see docs/cron-task.md); an unresolved list grants nothing.
     """
-    sender = msg.get("from") or {}
-    username = sender.get("username")
-    if sender.get("is_bot") and username:
-        return f"to: @{username}\n\n"
-    return ""
-
-
-def _coalesce(rows):
-    """Group allowed rows into tasks; rows are already command-free."""
+    allowed_trust = set(trusted or ())
     tasks = []
     current = None
     last_msg = None
@@ -286,6 +274,8 @@ def _coalesce(rows):
                 # otherwise sit at "Queued" forever
                 _discard_bubble(chat_id, placeholder)
         else:
+            sender = msg.get("from") or {}
+            sender_id = sender.get("id")
             current = {
                 "chat_id": chat_id,
                 "update_ids": [row["update_id"]],
@@ -294,6 +284,11 @@ def _coalesce(rows):
                 "thread_id": msg.get("message_thread_id"),
                 "reply_to_id": msg.get("message_id"),
                 "reply_header": _reply_header(msg),
+                "sender_id": sender_id if sender_id is not None else None,
+                # the allowlist exists to vouch for bot peers; a human
+                # sender never gains operator parity through it
+                "sender_trusted": bool(
+                    sender.get("is_bot") and sender_id in allowed_trust),
                 # read before the new turns are recorded: the context as it
                 # stood when the update arrived, for this topic alone
                 "history": transcript.get_history(
@@ -310,7 +305,12 @@ def _joins(msg, last_msg):
     A forum topic is a separate conversation: rows from different topics
     never share a task, or the reply would land in the wrong one.
     """
-    if msg.get("message_thread_id") != last_msg.get("message_thread_id"):
+    # One task is one sender: trust and `reply_header` come from the
+    # opening body, so mixing senders would mislabel both. A forum topic
+    # is likewise its own conversation; rows from different topics never
+    # share a task, or the reply would land in the wrong one.
+    if (msg.get("message_thread_id") != last_msg.get("message_thread_id")
+            or _sender_id(msg) != _sender_id(last_msg)):
         return False
     group = msg.get("media_group_id")
     if group is not None and group == last_msg.get("media_group_id"):
@@ -405,8 +405,9 @@ def _serverless_read(state, app_id):
         # callback presses; reply fresh then.
         rows.append({"update_id": r["update_id"], "body": json.loads(r["body"]),
                      "placeholder_message_id": r.get("placeholder_message_id")})
-    owner_id = _owner_chat_id(app_id, state)
-    groups = _allowed_group_ids(app_id, state)
+    load = _settings_loader(app_id)
+    owner_id = _owner_chat_id(app_id, state, load)
+    groups = _allowed_group_ids(app_id, state, load)
     allowed_chats = _scope(owner_id, groups)
     kept, skipped = _apply_chat_filter(rows, owner_id, groups)
     # Rejected rows must not stay claimed: they would be re-read and
@@ -417,7 +418,7 @@ def _serverless_read(state, app_id):
         _ack(state, app_id, [r["update_id"] for r in skipped])
     fresh, _dups = _dedup_replied(state, app_id, kept)
     remaining, handled = _handle_commands(state, app_id, fresh, allowed_chats)
-    tasks = _coalesce(remaining)
+    tasks = _coalesce(remaining, _trusted_sender_ids(app_id, state, load))
     state["failures"] = 0
     _save_state(state)
     return {"ok": True, "mode": "serverless", "rows": tasks,
@@ -429,11 +430,12 @@ def _getupdates_read(state):
     updates = telegram.get_updates(offset=state.get("offset") or None)
     rows = [{"update_id": u["update_id"], "body": u,
              "placeholder_message_id": None} for u in updates]
-    owner_id = _owner_chat_id(None, state)
-    allowed_chats = _scope(owner_id, _allowed_group_ids(None, state))
+    load = _settings_loader(None)
+    owner_id = _owner_chat_id(None, state, load)
+    allowed_chats = _scope(owner_id, _allowed_group_ids(None, state, load))
     kept, skipped = _apply_chat_filter(rows, owner_id, allowed_chats)
     remaining, handled = _handle_commands(state, None, kept, allowed_chats)
-    tasks = _coalesce(remaining)
+    tasks = _coalesce(remaining, _trusted_sender_ids(None, state, load))
     # An offset confirms everything at or below it, so it can only move
     # once no task is left for the agent: with work pending, the agent's
     # own ack moves it past the whole batch. A handled command may thus

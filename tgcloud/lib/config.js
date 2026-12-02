@@ -7,6 +7,7 @@
 export const OWNER_CHAT_ID_KEY = 'owner_chat_id';
 export const BOT_USERNAME_KEY = 'bot_username';
 export const ALLOWED_GROUP_IDS_KEY = 'allowed_group_ids';
+export const TRUSTED_SENDER_IDS_KEY = 'trusted_sender_ids';
 
 // How many pending updates one queue read returns.
 export const QUEUE_READ_LIMIT = 50;
