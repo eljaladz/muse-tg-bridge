@@ -7,6 +7,7 @@
 //                                 (status='processing', claimed_at=now) in one statement
 //   { op: 'ack', ids: [...] }  -> { acked: n }
 //   { op: 'release', ids: [...] } -> { released: n }
+//   { op: 'count' }            -> { rows: n }   pending + processing
 //   { op: 'settings' }         -> { owner_chat_id, bot_username,
 //                                   allowed_group_ids, trusted_sender_ids }
 import { EndpointError } from 'sdk';
