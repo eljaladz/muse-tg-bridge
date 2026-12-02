@@ -75,11 +75,21 @@ names bot senders that may give Muse operator-equivalent instructions
 `docs/cron-task.md`. Leave it empty unless you are deliberately running
 such a peer: a listed sender acts with the owner's authority.
 
-Re-running `seed.py` overwrites the settings, and every key is written
-on each run: a re-seed without `--trusted-sender-ids` (or
-`--group-ids`) clears that list, revoking operator trust and any
-auto-enrolled groups. Pass the values again, or re-add them afterwards.
-It never prints them.
+After the first seed, manage that one list with `scripts/trusted.py`, which
+writes only `trusted_sender_ids` and cannot disturb the owner id, the bot
+username, or the group allowlist:
+
+```bash
+python3 scripts/trusted.py list              # audit the allowlist
+python3 scripts/trusted.py add <sender id>   # grant operator parity
+python3 scripts/trusted.py remove <sender id>  # revoke it
+```
+
+`seed.py --trusted-sender-ids` remains valid for a full first-time seed; both
+write the same `config` key. Prefer `trusted.py` once the bot is running,
+because re-running `seed.py` rewrites every key: a seed without
+`--trusted-sender-ids` (or `--group-ids`) clears that list, revoking operator
+trust and any auto-enrolled groups. Neither script prints a value.
 
 ## 5. Schedule the poller
 
