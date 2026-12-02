@@ -216,9 +216,11 @@ same ground in two halves:
   the reply is delivered, then stops itself after `--max-duration`
   (120 seconds by default) if it is still running. When the work needs
   tool calls or several steps, the run edits the arrival bubble at
-  milestones into a running step log — one line per real step
-  (`web_search: <url>`, `run: <command>`, `edit: <file>`, ending with
-  `done`) — so the tool calls are visible in the chat. The bubble then
+  milestones into a running step log — one emoji-prefixed action line
+  per real step, plain unformatted text (`📖 Read
+  tgcloud/handlers/message.js`, `🐍 python3 scripts/telegram.py download
+  123 456`, `✉️ Delivering response`; no markup, no lead-in line, no
+  trailing marker) — so the work is visible in the chat. The bubble then
   stays as its own message: it is the activity log, and the answer
   arrives as a second, fresh message. When the answer is plain and fits
   one message, the run edits the bubble into the reply itself, so a

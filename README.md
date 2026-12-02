@@ -30,10 +30,13 @@ silent during the poll gap. Once the poller run starts, up to a minute
 later, the typing indicator stays on continuously (a background loop
 re-sends it every 2 seconds, the way the hermes-agent gateway does).
 The run edits the arrival bubble: if the reply needs tool calls or
-several steps it becomes a step log — one line per real step
-(`web_search: <url>`, `run: <command>`, `edit: <file>`) — and the
-answer arrives as a fresh message; a plain reply edits the bubble into
-the answer itself when it fits one message, so the turn is one
+several steps it becomes a step log — one line per real step, plain
+unformatted text, each line starting directly with its category emoji
+(`📖 Read tgcloud/handlers/message.js`, `🔍 Searching Telegram Bot API
+file URL`, `✉️ Delivering response`; no lead-in line, no trailing
+marker) — and the answer arrives as a fresh message; a plain reply
+edits the bubble into the answer itself when it fits one message, so
+the turn is one
 message. A longer plain reply is sent fresh (chunked or as a document)
 and the bubble is deleted. Nothing is pinned: Hermes never pins,
 and the bubble costs one send plus edits, not the four calls (send, pin,

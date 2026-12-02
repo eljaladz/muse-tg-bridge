@@ -37,8 +37,9 @@ Rules:
   An unescaped `<` in HTML mode makes the whole send fail.
 - Keep replies short and scannable: a bold lead line, then the detail;
   `<pre>` for commands and code, `<blockquote>` for quoted text.
-- The step-log bubble (see `docs/cron-task.md`) stays plain text:
-  formatting there adds noise to a log.
+- The step-log bubble (see `docs/cron-task.md`) stays plain text with
+  no parse mode: one emoji-prefixed action line per step, no markup.
+  Formatting there adds noise to a log.
 - Link previews still apply: any bare URL in the text gets a preview
   card unless `link_preview_options` disables it (not exposed by the
   scripts yet; a bare URL is usually what you want).

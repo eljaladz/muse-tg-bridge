@@ -67,8 +67,11 @@ module `handlers/message`.
   sees them. A task carries `thread_id`, `reply_to_id`, and
   `reply_header` (`to: @bot` for bot senders). It replies by editing the
   arrival bubble — into a step log at milestones when the reply needs
-  several steps (`web_search: <url>`, `run: <command>`, `edit: <file>`,
-  ending with `done`) and then sending the answer fresh, or straight
+  several steps, one emoji-prefixed action line per real step in plain
+  unformatted text (`📖 Read tgcloud/handlers/message.js`, `🔍 Searching
+  Telegram Bot API file URL`, `✉️ Delivering response`; no lead-in
+  line, no markup, no trailing `done`) and then sending the answer
+  fresh, or straight
   into the reply for a plain answer — then appends both turns to
   `state/transcripts/<chat_id>[_<thread_id>].jsonl` and acks the task's
   update ids (or `release`s them on a transient failure). `telegram.py

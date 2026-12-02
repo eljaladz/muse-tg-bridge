@@ -149,14 +149,17 @@ python3 scripts/telegram.py typing-loop <chat_id> --thread-id <thread_id> &
      kill the loop and release the task so the next run retries it.
 
    - Use the arrival bubble when the task has one (private chats only —
-     group tasks have null and answer fresh):
-```bash
-python3 scripts/telegram.py edit <chat_id> <message_id> "Working on it:
+     group tasks have null and answer fresh). The log is plain text:
+     no `--parse-mode`, no markup, so the lines render exactly as sent.
 
-web_search: core.telegram.org/bots/api
-run: python3 scripts/telegram.py --help
-edit: docs/cron-task.md
-done"
+```bash
+python3 scripts/telegram.py edit <chat_id> <message_id> "📚 Loading telegram-bot-gateway docs
+📖 Read tgcloud/handlers/message.js
+🔍 Searching Telegram Bot API file URL
+🐍 python3 scripts/telegram.py download 123 456
+📝 Edit scripts/telegram.py
+💾 Saving updated state
+✉️ Delivering response"
 ```
 
      Three cases:
@@ -167,18 +170,34 @@ done"
      - **Plain answer.** Edit the arrival bubble into the final reply
        in step 5 and send nothing else: one message for the whole turn.
      - **`placeholder_message_id` is null** (the bubble send failed, or
-       a callback press). Send a fresh "Processing..." bubble only when
-       the work needs several steps; a plain answer is just sent in
-       step 5.
+       a callback press). Send a fresh step-log bubble only when the
+       work needs several steps; a plain answer is just sent in step 5.
 
-     Step lines use the form `<verb>: <detail>` — `web_search: <url>`,
-     `run: <command>`, `edit: <file>`, `read: <file>` — and the log
-     ends with `done` when the work is finished. Keep it to a few
-     edits, one per real step (research, reading a file, composing).
-     All bubble text is English, plain text with unicode symbols
-     only — no emoji except the leading ⏳ in the handler's arrival
-     bubble. Never edit the bubble to text identical to what it already
-     says — Telegram rejects a no-op edit.
+     The bubble holds exactly the action lines, in plain unformatted
+     text: no blockquote or other markup, no lead-in line ("Working on
+     it:", "Processing..."), no closing line ("done", "🚀"). Start with
+     the first action and stop at the last one. Keep it to a few edits,
+     one per real step (research, reading a file, composing), and never
+     edit it to text identical to what it already says — Telegram
+     rejects a no-op edit.
+
+     Each line is one action, starting directly with the emoji for its
+     category:
+
+     | Emoji | Action |
+     | --- | --- |
+     | 🐍 | Running Python — `python`, `python3`, `pytest`, a `scripts/` command |
+     | 🐚 | Shell and OS work — `bash`, `rm`, `cp`, `mv`, `mkdir`, `curl` |
+     | 📖 | Reading files and inspecting code — `cat`, viewing a source file |
+     | 📝 | Editing, writing, patching, refactoring a file |
+     | 🔍 | Searching and investigating — `web_search`, inspecting output |
+     | 🌐 | Browsing the web or extracting a URL |
+     | 💾 | Saving state — `sqlite`, `poll-state.json`, `config` |
+     | 📸 | Vision, image generation, media processing |
+     | 📥 | Downloading an inbound file — `telegram.py download` |
+     | ✉️ | Sending outbound messages — `sendMessage`, `sendDocument` |
+     | 📚 | Loading knowledge, skills, or docs |
+     | ⏳ | Long waits, throttles, polling the queue |
 
    - If the task has text, answer it in your own voice, text only,
      concise and helpful. If it has several bodies, answer them as one

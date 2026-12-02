@@ -431,13 +431,22 @@ class CommandTests(StateCase):
         ack.assert_not_called()
         send.assert_not_called()
 
-    def test_placeholder_can_be_edited(self):
+    def test_placeholder_can_be_edited_with_a_plain_step_log(self):
+        log = ("🐍 python3 scripts/queue.py read\n"
+               "📖 Read tgcloud/handlers/message.js\n"
+               "🔍 Searching Telegram Bot API file URL\n"
+               "✉️ Delivering response")
         with mock.patch.object(
                 telegram, "api",
                 return_value={"ok": True, "result": {"message_id": 555}}) as api:
-            telegram.edit_message_text(7, 555, "Working on it: done")
+            telegram.edit_message_text(7, 555, log)
         self.assertEqual(api.call_args.args[0], "editMessageText")
-        self.assertEqual(api.call_args.args[1]["message_id"], 555)
+        payload = api.call_args.args[1]
+        self.assertEqual(payload["message_id"], 555)
+        # plain unformatted text: the log goes out verbatim, one emoji
+        # action line each, with no parse mode and no markup wrapper
+        self.assertEqual(payload["text"], log)
+        self.assertNotIn("parse_mode", payload)
 
 
 class ChunkTests(StateCase):
