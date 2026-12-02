@@ -508,6 +508,30 @@ def get_updates(offset=None):
     return _check(api("getUpdates", payload, timeout=35))
 
 
+
+def set_my_commands(commands, scope=None):
+    """Register the bot command menu. `commands` is a list of
+    {command, description}; `scope` narrows where the menu applies."""
+    payload = {"commands": commands}
+    if scope:
+        payload["scope"] = scope
+    return _check(api("setMyCommands", payload))
+
+
+def get_my_commands(scope=None):
+    payload = {}
+    if scope:
+        payload["scope"] = scope
+    return _check(api("getMyCommands", payload))
+
+
+def delete_my_commands(scope=None):
+    payload = {}
+    if scope:
+        payload["scope"] = scope
+    return _check(api("deleteMyCommands", payload))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=[

@@ -110,6 +110,23 @@ The agent reads the printed updates, replies with
 python3 scripts/queue.py ack <update_id>...
 ```
 
+## 5b. Register the command menu
+
+The "/" menu Telegram shows is registered once, and again whenever the
+registry changes:
+
+```bash
+python3 scripts/commands.py sync    # register the menu (idempotent)
+python3 scripts/commands.py list    # show what Telegram has
+python3 scripts/commands.py delete  # clear it
+```
+
+`sync` sets the menu for both the private-chat and all-group scopes. The
+menu comes from `COMMANDS` in `scripts/queue_msgs.py`, the same registry
+the poller dispatches on, so the menu and the code cannot diverge — change
+the registry, re-run `sync`. It is safe to re-run: registering the same
+commands twice changes nothing.
+
 ## 6. Test it
 
 Send the bot `/start` and then a short message. Within about a minute

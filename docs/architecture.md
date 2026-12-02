@@ -66,10 +66,16 @@ id and idempotent, so a late ack from the first run is harmless.
 `ack` deletes rows by id and reports `acked` from the rows affected.
 `release` is the polite exit: it resets ids to `pending` with
 `claimed_at = 0`, so a transient failure is retried on the next tick
-instead of waiting out the lease. `count` counts rows with `status !=
-'completed'` (pending plus processing). `settings` returns
-`owner_chat_id`, `bot_username`, `allowed_group_ids`, and
-`trusted_sender_ids` from the `config` table.
+instead of waiting out the lease — bounded by `attempts`, which it
+raises. At `QUEUE_MAX_ATTEMPTS` (3, in `tgcloud/lib/config.js`) the row
+becomes `status='abandoned'` with `claimed_at = 0` and is never claimed
+again, so one row the agent keeps refusing cannot burn a model turn
+every lease; `read` excludes abandoned rows and the release reply counts
+the ones that just crossed the line. `count` returns `rows`
+(pending + processing), `abandoned`, and `oldest_created_at` (for
+`/status`'s `oldest_age`). `settings` returns `owner_chat_id`,
+`bot_username`, `allowed_group_ids`, and `trusted_sender_ids` from the
+`config` table.
 
 ## Who may be answered
 

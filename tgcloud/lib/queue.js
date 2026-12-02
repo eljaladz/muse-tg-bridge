@@ -11,8 +11,9 @@ export async function insertUpdate(update, placeholderMessageId = null) {
   const ts = Math.floor(Date.now() / 1000);
   const res = await db.run(
     'INSERT OR IGNORE INTO updates ' +
-      '(update_id, body, status, created_at, placeholder_message_id, claimed_at) ' +
-      'VALUES (:id, :body, :status, :ts, :ph, :claimed)',
+      '(update_id, body, status, created_at, placeholder_message_id, ' +
+      'claimed_at, attempts) ' +
+      'VALUES (:id, :body, :status, :ts, :ph, :claimed, :attempts)',
     {
       ':id': update.update_id,
       ':body': JSON.stringify(update),
@@ -20,6 +21,7 @@ export async function insertUpdate(update, placeholderMessageId = null) {
       ':ts': ts,
       ':ph': placeholderMessageId,
       ':claimed': 0,
+      ':attempts': 0,
     },
   );
   // 0 means the update_id was already queued: the caller's new bubble is

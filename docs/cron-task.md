@@ -105,13 +105,17 @@ python3 scripts/queue.py read
    Slash commands are handled inside `read` and never reach you, so
    they cost no model tokens. `/new` and `/reset` clear the transcript
    for that chat or topic and reply `Session reset. Context cleared.`;
-   `/status` replies with `mode:`, `queue:`, `flood:`, and
-   `transcript:` lines; `/help` lists the commands. The confirmation
-   edits that command's arrival bubble, so no "Queued" bubble is left
-   behind. Those updates are already acked and counted in `handled`, so
-   `handled` is work already done, not work to do. Updates from any
-   chat other than the owner or an allowed group are counted in
-   `skipped`.
+   `/status` replies with `mode:`, `queue:`, `abandoned:`, `oldest_age:`,
+   `flood:`, and `transcript:` lines; `/help` lists the commands. A
+   single-token slash command that is not one of those — a typo like
+   `/statsu`, or `/repo-status` — gets one reply naming it and the
+   available commands, and is acked the same way, so it never reaches
+   the model either. Multi-token slash text is a prompt, not a command:
+   `/ask@bot do X` is left for you. Every such reply edits the command's
+   arrival bubble, so no "Queued" bubble is left behind, and all of them
+   are counted in `handled`: `handled` is work already done, not work to
+   do. Updates from any chat other than the owner or an allowed group
+   are counted in `skipped`.
 
 3. If `ok` is false, do nothing and stay silent. The failure counter
    in `state/poll-state.json` handles the switch to `getUpdates` after
@@ -348,9 +352,16 @@ python3 scripts/queue.py release <update_id>...
 ```
 
    `release` resets the rows to `pending` with `claimed_at = 0`, so the
-   next run retries immediately instead of waiting out the lease. A
-   released task is answered again, so only release work you did not
-   deliver.
+   next run retries immediately instead of waiting out the lease — but
+   it is bounded. Each release increments the row's `attempts`; at
+   `QUEUE_MAX_ATTEMPTS` (3) the row becomes `abandoned` instead of
+   `pending`, is never handed out again, and shows up as `abandoned:` in
+   `/status`. The release reply carries `abandoned: n` for the rows that
+   just crossed that line, so a run that abandons work should mention it
+   in its next `/status` rather than dropping it silently. A released
+   task is answered again only while it is still `pending`, so release
+   work you did not deliver, and check `abandoned:` if the same update
+   keeps coming back.
 
    If the reply went out but `transcript.py append` failed, ack anyway
    and note the gap in the run log: losing one transcript record is

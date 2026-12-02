@@ -22,7 +22,8 @@ import { pathToFileURL } from 'node:url';
 
 const db = new DatabaseSync(':memory:');
 db.exec("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)");
-db.exec("CREATE TABLE updates (update_id INTEGER PRIMARY KEY, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL DEFAULT 0, placeholder_message_id INTEGER, claimed_at INTEGER NOT NULL DEFAULT 0)");
+// Mirrors tgcloud/schema.js `updates`; add every new column here too.
+db.exec("CREATE TABLE updates (update_id INTEGER PRIMARY KEY, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL DEFAULT 0, placeholder_message_id INTEGER, claimed_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)");
 const seed = db.prepare('INSERT INTO config (key, value) VALUES (?, ?)');
 seed.run('owner_chat_id', '42');
 seed.run('bot_username', 'bridge_bot');

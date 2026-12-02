@@ -30,6 +30,7 @@ Commands:
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -37,6 +38,7 @@ import tg_api  # noqa: E402
 import telegram  # noqa: E402
 import transcript  # noqa: E402
 from queue_msgs import (  # noqa: E402
+    COMMANDS as _COMMANDS,
     chat_id_of as _chat_id_of,
     command_of as _command_of,
     media_kind as _media_kind,
@@ -47,6 +49,8 @@ from queue_msgs import (  # noqa: E402
     sender_id as _sender_id,
     sender_is_bot as _sender_is_bot,
     sender_role as _sender_role,
+    status_lines as _status_lines,
+    unknown_command as _unknown_command,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -58,11 +62,13 @@ DEFAULT_STATE = {"mode": "serverless", "failures": 0, "offset": 0,
                  "owner_chat_id": None, "allowed_group_ids": None,
                  "trusted_sender_ids": None, "replied": [], "flood_until": 0}
 
+# Derived from the registry so help and the Telegram menu cannot drift.
 HELP_TEXT = ("Commands:\n"
-             "/new or /reset - clear the transcript for this chat\n"
-             "/status - show bridge status\n"
-             "/help - show this message\n"
-             "Any other message goes to Muse.")
+             + "\n".join(f"/{name} - {desc.lower()}" for name, desc in _COMMANDS)
+             + "\nAny other message goes to Muse.")
+
+UNKNOWN_COMMAND_TEXT = ("Unknown command: {token}. Available: "
+                        + ", ".join(f"/{name}" for name, _ in _COMMANDS))
 
 
 def _load_state():
@@ -324,20 +330,34 @@ def _joins(msg, last_msg):
 
 
 def _status_text(state, app_id, chat_id, thread_id=None):
+    """Queue health for `/status`.
+
+    `oldest_age` is the number of seconds since the oldest live row;
+    `none` on an empty queue, and `unknown` when the deploy is too old to
+    report timestamps at all (see queue_msgs.status_lines)."""
     if state["mode"] == "serverless":
-        queued = _run(app_id, {"op": "count"}).get("rows")
+        payload = _run(app_id, {"op": "count"})
+        queued = payload.get("rows")
+        abandoned = payload.get("abandoned")
+        if "oldest_created_at" in payload:
+            oldest = payload.get("oldest_created_at")
+            age = "none" if oldest is None else max(0, int(time.time() - oldest))
+        else:
+            age = None  # older deploy: the field is absent, not zero rows
     else:
+        # getUpdates carries no row timestamps: the count is knowable, the
+        # age is not. Nothing is ever abandoned here — there is no lease —
+        # so 0 is truthful rather than unknown.
         queued = len(telegram.get_updates(offset=state.get("offset") or None))
+        abandoned = 0
+        age = None
     flood = tg_api.check_flood_cooldown()
     flood_line = (f"flood: cooling {round(flood['remaining'])}s"
                   if flood.get("cooling") else "flood: clear")
     entries = len(transcript.get_history(chat_id, 1000, thread_id))
-    return "\n".join([
-        f"mode: {state['mode']}",
-        f"queue: {queued}",
-        flood_line,
-        f"transcript: {entries} entries",
-    ])
+
+    return _status_lines(state["mode"], queued, abandoned, age,
+                         flood_line, entries)
 
 
 def _discard_bubble(chat_id, message_id):
@@ -376,20 +396,34 @@ def _run_command(state, app_id, chat_id, cmd, row, thread_id=None):
 
 
 def _handle_commands(state, app_id, rows, allowed_chats):
-    """Run slash commands; return (remaining rows, acked command count)."""
+    """Run slash commands; return (remaining rows, acked command count).
+
+    A single-token command that is not in the registry gets one plain
+    reply and is acked too, so a typo costs no model turn and cannot be
+    mistaken for a prompt. Multi-token slash text is left alone: it is a
+    message, not a command.
+    """
     remaining, handled = [], 0
     for row in rows:
         body = row["body"]
         chat_id = _chat_id_of(body)
         msg = _message_of(body)
-        cmd = (_command_of(msg.get("text"))
-               if chat_id in allowed_chats else None)
-        if cmd is None:
+        text = msg.get("text")
+        thread_id = msg.get("message_thread_id")
+        if chat_id in allowed_chats:
+            cmd, unknown = _command_of(text), _unknown_command(text)
+        else:
+            cmd, unknown = None, None
+        if cmd is None and unknown is None:
             remaining.append(row)
             continue
         try:
-            _run_command(state, app_id, chat_id, cmd, row,
-                         msg.get("message_thread_id"))
+            if cmd is None:
+                _reply_in_bubble(row, chat_id,
+                                 UNKNOWN_COMMAND_TEXT.format(token=unknown),
+                                 thread_id)
+            else:
+                _run_command(state, app_id, chat_id, cmd, row, thread_id)
             _ack(state, app_id, [row["update_id"]],
                  defer_getupdates=(state["mode"] != "serverless"))
             handled += 1
@@ -513,8 +547,10 @@ def cmd_release(app_id, ids):
         print(json.dumps(_run(app_id, {"op": "release",
                                        "ids": [int(i) for i in ids]})))
     else:
-        # getupdates mode has no lease: the offset is the only ack.
-        print(json.dumps({"ok": True, "op": "release", "released": 0}))
+        # getupdates mode has no lease: the offset is the only ack, so
+        # nothing was released and nothing can be abandoned here.
+        print(json.dumps({"ok": True, "op": "release", "released": 0,
+                          "abandoned": 0}))
 
 
 def cmd_count(app_id):
@@ -524,7 +560,8 @@ def cmd_count(app_id):
     else:
         updates = telegram.get_updates(offset=state.get("offset") or None)
         print(json.dumps({"ok": True, "mode": "getupdates",
-                          "rows": len(updates)}))
+                          "rows": len(updates), "abandoned": 0,
+                          "oldest_created_at": None}))
 
 
 def main():

@@ -16,3 +16,9 @@ export const QUEUE_READ_LIMIT = 50;
 // row. A poller turn slower than this can be answered twice (ack by id
 // still removes the row).
 export const QUEUE_LEASE_SECONDS = 300;
+
+// How many times a row may be released before it is abandoned. On the
+// third release the row becomes `status='abandoned'` and is never handed
+// to the agent again, so one poisoned update cannot burn a model turn
+// every lease forever.
+export const QUEUE_MAX_ATTEMPTS = 3;

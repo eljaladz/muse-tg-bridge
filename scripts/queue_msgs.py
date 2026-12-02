@@ -90,14 +90,77 @@ def is_command(text):
     return bool(text) and text.strip().startswith("/")
 
 
-def command_of(text):
-    """The handled command in text, or None. Bare commands only."""
+# The single source of truth for slash commands: the poller's help text,
+# its command dispatch, and the Telegram menu (scripts/commands.py) all
+# read this. Descriptions are what Telegram shows, so each must stay within
+# its 60-character limit.
+COMMANDS = (
+    ("new", "Start a fresh session for this chat"),
+    ("reset", "Clear this chat's session (same as /new)"),
+    ("status", "Show bridge, queue and flood status"),
+    ("help", "List the available commands"),
+)
+
+COMMAND_NAMES = tuple(name for name, _ in COMMANDS)
+
+
+def command_menu():
+    """The registry as Telegram `BotCommand` objects."""
+    return [{"command": name, "description": desc} for name, desc in COMMANDS]
+
+
+def _single_token(text):
+    """The lowercased, `@mention`-stripped slash token, else None.
+
+    Only a one-token message qualifies; `/ask@bot do X` is a prompt.
+    """
     if not is_command(text):
         return None
     parts = text.strip().split()
     if len(parts) != 1:
         return None
-    token = parts[0].lower().split("@", 1)[0]
-    if token in ("/new", "/reset", "/status", "/help"):
-        return token[1:]
-    return None
+    return parts[0].lower().split("@", 1)[0]
+
+
+def command_of(text):
+    """The handled command in text, or None. Bare commands only."""
+    token = _single_token(text)
+    if token is None or token[1:] not in COMMAND_NAMES:
+        return None
+    return token[1:]
+
+
+def unknown_command(text):
+    """A single-token slash command not in `COMMANDS`, as `/name`.
+
+    Multi-token slash text is left alone: `/ask@bot do X` is a prompt, not
+    a command, and must keep its current behaviour.
+    """
+    token = _single_token(text)
+    if token is None or token[1:] in COMMAND_NAMES:
+        return None
+    return token
+
+
+def status_lines(mode, queue, abandoned, oldest_age, flood_line, transcript_n):
+    """The `/status` report, one `label: value` line each.
+
+    A `None` value means the endpoint could not supply the field (an
+    older deploy) and prints `unknown`; a string value is a sentinel such
+    as `none` for an empty queue and prints as-is.
+    """
+    def show(value, suffix=""):
+        if value is None:
+            return "unknown"
+        if isinstance(value, str):
+            return value
+        return f"{value}{suffix}"
+
+    return "\n".join([
+        f"mode: {mode}",
+        f"queue: {show(queue)}",
+        f"abandoned: {show(abandoned)}",
+        f"oldest_age: {show(oldest_age, 's')}",
+        flood_line,
+        f"transcript: {transcript_n} entries",
+    ])

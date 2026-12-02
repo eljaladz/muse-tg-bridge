@@ -4,24 +4,39 @@
 // scripts/queue.py). Ops, passed as the run args object:
 //   { op: 'read' }             -> { rows: [{ update_id, body, placeholder_message_id }] }
 //                                 claims pending rows and stale processing rows
-//                                 (status='processing', claimed_at=now) in one statement
+//                                 (status='processing', claimed_at=now) in one
+//                                 statement; never claims an 'abandoned' row
 //   { op: 'ack', ids: [...] }  -> { acked: n }
-//   { op: 'release', ids: [...] } -> { released: n }
-//   { op: 'count' }            -> { rows: n }   pending + processing
+//   { op: 'release', ids: [...] } -> { released: n, abandoned: n }
+//                                 raises attempts; on reaching
+//                                 QUEUE_MAX_ATTEMPTS the row becomes
+//                                 'abandoned' (claimed_at cleared) and is
+//                                 never read again — `abandoned` counts the
+//                                 rows that just crossed that line
+//   { op: 'count' }            -> { rows: n, abandoned: n, oldest_created_at: n }
+//                                 rows = pending + processing
 //   { op: 'settings' }         -> { owner_chat_id, bot_username,
 //                                   allowed_group_ids, trusted_sender_ids }
 import { EndpointError } from 'sdk';
 import db from 'sdk/db';
-import { QUEUE_READ_LIMIT, QUEUE_LEASE_SECONDS } from '../lib/config.js';
+import {
+  QUEUE_READ_LIMIT,
+  QUEUE_LEASE_SECONDS,
+  QUEUE_MAX_ATTEMPTS,
+} from '../lib/config.js';
 
 // One statement: select pending or stale rows, mark them processing, and
 // return exactly the rows this call claimed. Two callers can run
-// concurrently without handing out the same update twice.
+// concurrently without handing out the same update twice. The
+// `status != 'abandoned'` guard is belt-and-braces: such a row matches
+// neither branch above, and this keeps that explicit.
 const CLAIM_SQL =
   "UPDATE updates SET status = 'processing', claimed_at = :now " +
   'WHERE update_id IN (' +
-  "SELECT update_id FROM updates WHERE status = 'pending' " +
-  "OR (status = 'processing' AND claimed_at < :stale) " +
+  'SELECT update_id FROM updates ' +
+  "WHERE (status = 'pending' " +
+  "OR (status = 'processing' AND claimed_at < :stale)) " +
+  "AND status != 'abandoned' " +
   'ORDER BY update_id LIMIT :limit) ' +
   'RETURNING update_id, body, placeholder_message_id';
 
@@ -54,21 +69,40 @@ export default async function (args, ctx) {
   if (op === 'release') {
     const ids = Array.isArray(args.ids) ? args.ids : [];
     let released = 0;
+    let abandoned = 0;
     for (const id of ids) {
       const r = await db.run(
-        "UPDATE updates SET status = 'pending', claimed_at = 0 " +
-          "WHERE update_id = :id AND status = 'processing'",
-        { ':id': id },
+        'UPDATE updates SET attempts = attempts + 1, ' +
+          'status = CASE WHEN attempts + 1 >= :max ' +
+          "THEN 'abandoned' ELSE 'pending' END, " +
+          "claimed_at = 0 WHERE update_id = :id AND status = 'processing' " +
+          'RETURNING status',
+        { ':id': id, ':max': QUEUE_MAX_ATTEMPTS },
       );
-      released += r.rowsAffected || 0;
+      const changed = r.rows || [];
+      released += changed.length;
+      abandoned += changed.filter((row) => row.status === 'abandoned').length;
     }
-    return { ok: true, op: 'release', released };
+    return { ok: true, op: 'release', released, abandoned };
   }
   if (op === 'count') {
     const c = await db.get(
-      "SELECT COUNT(*) AS n FROM updates WHERE status != 'completed'",
+      "SELECT COUNT(*) AS n FROM updates WHERE status IN ('pending','processing')",
     );
-    return { ok: true, op: 'count', rows: c ? c.n : null };
+    const a = await db.get(
+      "SELECT COUNT(*) AS n FROM updates WHERE status = 'abandoned'",
+    );
+    const o = await db.get(
+      "SELECT MIN(created_at) AS t FROM updates " +
+        "WHERE status IN ('pending','processing')",
+    );
+    return {
+      ok: true,
+      op: 'count',
+      rows: c ? c.n : null,
+      abandoned: a ? a.n : null,
+      oldest_created_at: o ? o.t : null,
+    };
   }
   if (op === 'settings') {
     const rows = await db.all('SELECT "key", value FROM config');
