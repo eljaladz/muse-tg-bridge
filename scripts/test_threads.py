@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Forum-thread, bot-header, and payload-targeting tests. Stdlib only."""
+import contextlib
 import importlib.util
+import io
 import sys
 import tempfile
 import unittest
@@ -187,10 +189,23 @@ class PayloadTests(TempCase):
         self.assertEqual(payload["message_thread_id"], 77)
         self.assertEqual(payload["reply_to_message_id"], 500)
 
+    def test_smart_send_routes_a_table_through_rich_with_topic(self):
+        table = "| Tool | Cost |\n|---|---|\n| queue | free |"
+        with mock.patch.object(telegram, "send_rich_message",
+                               return_value={"message_id": 1}) as rich, \
+                mock.patch.object(telegram, "send_message") as send:
+            out = telegram.send_smart(-1001, table, None, 77, 500)
+        self.assertEqual(out["method"], "rich_message")
+        rich.assert_called_once_with(-1001, {"markdown": table}, 77, 500)
+        send.assert_not_called()
+
     def test_smart_send_replies_only_on_first_chunk(self):
         text = "\n\n".join("z" * 3200 for _ in range(2))
-        with mock.patch.object(telegram, "send_message",
-                               return_value={"message_id": 1}) as send:
+        with mock.patch.object(telegram, "send_rich_message",
+                               side_effect=RuntimeError("rich rejected")), \
+                mock.patch.object(telegram, "send_message",
+                                  return_value={"message_id": 1}) as send, \
+                contextlib.redirect_stderr(io.StringIO()):
             out = telegram.send_smart(-1001, text, None, 77, 500)
         self.assertEqual(out["method"], "chunks")
         self.assertEqual(send.call_args_list[0].args[3:], (77, 500))

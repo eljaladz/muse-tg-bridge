@@ -255,10 +255,13 @@ python3 scripts/telegram.py send <chat_id> <text> --thread-id <thread_id> --repl
 ```
 
    With `placeholder_message_id` null, always send fresh.
-   `send` picks the delivery form by length: up to 4000 characters go
-   as one message; 4001–32768 characters are split paragraph-aware
-   into chunks of at most 4000, each suffixed ` (i/N)`; above 32768
-   characters, or more than 8 chunks, the text is written to
+   `send` picks the transport: up to 4000 characters go as one message
+   — or as one rich message when the text carries Markdown that needs
+   it (a GFM table, a check list, a code fence); 4001–32768 characters
+   go as a single rich message with the `markdown` variant, so a long
+   answer is not split into `(i/N)` parts. If Telegram rejects the rich
+   send it falls back to paragraph-aware chunks of at most 4000; above
+   32768 characters, or more than 8 chunks, the text is written to
    `files/outgoing/<unix_ts>_reply.md` and sent as a document with a
    caption capped at 1024 characters. Those numbers are bridge policy,
    not Telegram guarantees. The document fallback loses in-message

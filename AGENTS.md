@@ -75,7 +75,9 @@ module `handlers/message`.
   into the reply for a plain answer — then appends both turns to
   `state/transcripts/<chat_id>[_<thread_id>].jsonl` and acks the task's
   update ids (or `release`s them on a transient failure). `telegram.py
-  send` chunks long text and falls back to a `.md` document;
+  send` delivers through a ladder: one message, one rich `markdown`
+  message for 4001–32768 characters or Markdown tables/checklists,
+  then chunks, then a `.md` document (see `docs/rich-messages.md`);
   `--thread-id`/`--reply-to` target a forum topic and message;
   `typing-loop` self-terminates after 120 s; a Telegram 429 sets a
   flood cooldown that blocks all outbound calls. The owner is fixed:

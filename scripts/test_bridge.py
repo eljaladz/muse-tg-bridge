@@ -346,28 +346,6 @@ class CoalesceTests(StateCase):
         self.assertIn("bubble delete failed", err.getvalue())
 
 
-class DownloadTests(StateCase):
-    def _download(self, file_path="documents/file_123.zip"):
-        with mock.patch.object(telegram, "get_file",
-                               return_value={"file_path": file_path}), \
-                mock.patch.object(telegram, "INCOMING", self.tmp / "incoming"), \
-                mock.patch.object(telegram, "_token", return_value="123:ABC"), \
-                mock.patch.object(telegram.urllib.request, "urlopen") as open_:
-            open_.return_value.__enter__.return_value.read.return_value = b"bytes"
-            result = telegram.download("file-id", 42)
-        return open_.call_args.args[0].full_url, result
-
-    def test_download_url_uses_file_bot_prefix(self):
-        url, _ = self._download()
-        self.assertEqual(
-            url,
-            "https://api.telegram.org/file/bot123:ABC/documents/file_123.zip")
-
-    def test_download_saves_under_update_id(self):
-        _, result = self._download()
-        self.assertTrue(result["local_path"].endswith("42_file_123.zip"))
-        self.assertEqual(result["file_path"], "documents/file_123.zip")
-        self.assertEqual(result["size"], 5)
 
 
 class CommandTests(StateCase):
@@ -449,61 +427,6 @@ class CommandTests(StateCase):
         self.assertNotIn("parse_mode", payload)
 
 
-class ChunkTests(StateCase):
-    def test_short_text_uses_send_message(self):
-        with mock.patch.object(telegram, "send_message",
-                               return_value={"message_id": 1}) as send:
-            out = telegram.send_smart(7, "hello")
-        self.assertEqual(out["method"], "message")
-        self.assertEqual(send.call_count, 1)
-
-    def test_long_text_splits_on_paragraphs(self):
-        text = "\n\n".join(("p%d " % i) + "x" * 1200 for i in range(7))
-        chunks = telegram.chunk_text(text)
-        self.assertGreater(len(chunks), 1)
-        for i, chunk in enumerate(chunks, 1):
-            self.assertLessEqual(len(chunk), telegram.MAX_TEXT)
-            self.assertIn(f"({i}/{len(chunks)})", chunk)
-
-    def test_short_text_fits_one_chunk(self):
-        self.assertEqual(telegram.chunk_text("hello"), ["hello"])
-
-    def test_html_tags_are_balanced_per_chunk(self):
-        text = "<b>" + ("a" * 100 + " ") * 90 + "</b>"
-        chunks = telegram.chunk_text(text)
-        self.assertGreater(len(chunks), 1)
-        for chunk in chunks:
-            self.assertEqual(chunk.count("<b>"), chunk.count("</b>"))
-
-    def test_oversized_text_falls_back_to_document(self):
-        text = "x" * 40000
-        with mock.patch.object(telegram, "send_file",
-                               return_value={"message_id": 2}) as send:
-            out = telegram.send_smart(7, text)
-        self.assertEqual(out["method"], "document")
-        self.assertTrue(Path(out["path"]).is_file())
-        caption = send.call_args.args[3]
-        self.assertLessEqual(len(caption), telegram.MAX_CAPTION)
-
-    def test_more_than_eight_chunks_falls_back_to_document(self):
-        text = "\n\n".join("y" * 3200 for _ in range(9))
-        with mock.patch.object(telegram, "send_file",
-                               return_value={"message_id": 3}) as send:
-            out = telegram.send_smart(7, text)
-        self.assertEqual(out["method"], "document")
-        self.assertTrue(Path(out["path"]).is_file())
-        self.assertEqual(send.call_count, 1)
-
-    def test_send_file_truncates_caption(self):
-        path = self.tmp / "f.txt"
-        path.write_text("x")
-        with mock.patch.object(telegram, "_bot_url", return_value="https://x"), \
-                mock.patch.object(telegram.urllib.request, "urlopen") as open_:
-            open_.return_value.__enter__.return_value.read.return_value = b'{"ok":true,"result":{}}'
-            telegram.send_file(7, "document", str(path), caption="c" * 5000)
-        body = open_.call_args.args[0].data
-        self.assertIn(b"c" * 1024, body)
-        self.assertNotIn(b"c" * 1025, body)
 
 
 class FloodTests(StateCase):

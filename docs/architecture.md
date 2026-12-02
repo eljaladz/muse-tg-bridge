@@ -136,14 +136,19 @@ its recipient, and empty for a human.
 
 ## The outbound path
 
-`scripts/telegram.py send` chooses the delivery form by length: up to
-4000 characters as one message; 4001–32768 characters split
-paragraph-aware into chunks of at most 4000, each balanced for simple
-HTML tags and suffixed ` (i/N)`; above 32768 characters, or more than
-8 chunks, written to `files/outgoing/<unix_ts>_reply.md` and sent as a
-document with a caption capped at 1024 characters. These are bridge
-policy constants, not platform limits; the document fallback loses
-in-message formatting.
+`scripts/telegram.py send` picks the transport: up to 4000 characters
+go as one `sendMessage`, unless the text carries Markdown that needs
+the rich parser (a GFM table, a check list, a code fence); 4001–32768
+characters go as one `sendRichMessage` with the `markdown` variant, so
+a long answer is a single message instead of `(1/N)` parts. A rich
+send that Telegram rejects falls back to paragraph-aware chunks of at
+most 4000, each balanced for simple HTML tags, and above 32768
+characters or more than 8 chunks the text is written to
+`files/outgoing/<unix_ts>_reply.md` and sent as a document with a
+caption capped at 1024 characters. These are bridge policy constants,
+not platform limits; the chunk and document fallbacks lose rich
+formatting. `parse_mode=HTML` skips the rich rung — its tags are not
+Markdown. See `docs/rich-messages.md`.
 
 `--thread-id` and `--reply-to` target a forum topic and the incoming
 message: `send`, `send-file`, `send-rich`, `typing` and `typing-loop`

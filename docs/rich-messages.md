@@ -50,11 +50,33 @@ Also available on `sendMessage` without any new code: `reply_markup`
 `disable_notification`. The handler already answers `callback_query`
 presses; inline buttons on replies are a later step, not a new system.
 
-## Layer 2 — `sendRichMessage` blocks (adopted, for long answers)
+## Layer 2 — `sendRichMessage` markdown (adopted, for long answers)
 
 `sendRichMessage` takes an `InputRichMessage`: exactly one of `blocks`,
-`html`, or `markdown`, plus optional `media` and `is_rtl`. The `blocks`
-form is a real document, not decorated text:
+`html`, or `markdown`, plus optional `media` and `is_rtl`. The variant
+this bridge uses is `markdown`, and it is the one verified working live:
+
+```json
+{"chat_id": 12345, "rich_message": {"markdown": "## Bridge status\n\n| Tool | Cost |\n|---|---|\n| queue | free |"}}
+```
+
+It carries up to 32768 UTF-8 characters in one message and parses
+standard Markdown server-side — headings, blockquotes, fenced code
+blocks, task lists (`- [ ]`), and GFM pipe tables. A table does **not**
+need a hand-built JSON `blocks` tree: writing
+
+```
+| Tool | Cost |
+|---|---|
+| queue | free |
+```
+
+inside the `markdown` string renders as a real table on clients that
+support rich messages. The LLM writes Markdown as it normally would;
+`send_smart` picks the transport.
+
+The `blocks` variant is the lower-level form — a document tree, not
+decorated text:
 
 | Block | What it renders |
 | --- | --- |
@@ -78,31 +100,47 @@ Rich text inside blocks (`RichText`) adds `subscript`,
 `hashtag`, `cashtag`, `bot_command`, `email_address`,
 `phone_number`, `bank_card_number`, `ton_address`, and custom emoji.
 
-Use it through the poller scripts with a JSON file holding the
-`rich_message` object:
+An earlier version of this document showed a hand-written `blocks`
+payload for a heading, a `pre`, and a `details` section. That payload
+was rejected live with `RICH_MESSAGE_CONTENT_REQUIRED` — the shape as
+authored was not accepted — which is why the bridge does not use
+`blocks` for model output. Reach for it only with a payload verified
+against the live API; otherwise express the same thing in Markdown.
+
+### The delivery ladder in `send_smart`
+
+`scripts/telegram.py send` picks the transport by size and content:
+
+| Text | Transport |
+| --- | --- |
+| ≤ 4000 characters, no Markdown that needs the rich parser | one `sendMessage` |
+| ≤ 4000 characters with a GFM table, task list, or code fence | `sendRichMessage` `{"markdown": ...}` |
+| 4001–32768 characters | `sendRichMessage` `{"markdown": ...}` — one message, no `(1/N)` parts |
+| rich send rejected (rate limit, unsupported client, API error) | paragraph-aware chunks of ≤ 4000 through `sendMessage`, suffixed `(i/N)`, up to 8 |
+| > 32768 characters, or more than 8 chunks | written to `files/outgoing/<unix_ts>_reply.md` and sent as a document |
+
+A failed rich send logs `rich send failed` to stderr and continues down
+the ladder; it never fails the turn. `parse_mode=HTML` skips the rich
+rung, because HTML tags are not Markdown.
+
+Use it through the poller scripts — `send` applies the ladder itself:
+
+```bash
+python3 scripts/telegram.py send <chat_id> "<text>"
+```
+
+For a hand-built rich payload, `send-rich` takes a JSON file holding the
+`rich_message` object (`{"markdown": "..."}` or a verified `blocks`
+tree):
 
 ```bash
 python3 scripts/telegram.py send-rich <chat_id> rich.json
 ```
 
-```json
-{
-  "blocks": [
-    {"type": "heading", "size": 2, "text": "Bridge status"},
-    {"type": "paragraph", "text": "Revision 7 is live."},
-    {"type": "pre", "language": "bash", "text": "python3 scripts/queue.py read"},
-    {"type": "details", "summary": "Full log", "blocks": [
-      {"type": "paragraph", "text": "..."}
-    ]}
-  ]
-}
-```
-
-When to use it: a long answer that needs structure — headings, a
-table, a collapsible log, or buttons. When not to: short replies, the
-step-log bubble, and anything where a plain message is clearer. A rich
-message is one message; it does not replace the two-message shape
-(step-log bubble + answer) for multi-step work.
+When not to: short plain replies, the step-log bubble, and anything
+where a plain message is clearer. A rich message is one message; it does
+not replace the two-message shape (step-log bubble + answer) for
+multi-step work.
 
 ## Layer 3 — `sendRichMessageDraft` streaming (not adopted)
 
@@ -130,7 +168,8 @@ the poller ever becomes a long-lived process.
 ## Limits the docs do not state
 
 When a platform limit is unknown, this repo says so instead of quoting
-a number. Two that are known from the Bot API: message text is capped
-(4096 characters for `sendMessage`); rich messages have their own
-limits that the docs do not pin down, so keep rich messages short and
-split long answers into a second message if a send fails.
+a number. Known from the Bot API: `sendMessage` text is capped at 4096
+characters, and the `markdown` variant of `InputRichMessage` takes up
+to 32768 UTF-8 characters. Beyond that the rich API's own per-block and
+per-media ceilings are not documented here; the delivery ladder falls
+back to chunks and then to a `.md` document rather than guessing them.

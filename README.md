@@ -44,8 +44,9 @@ edit, unpin) a pinned placeholder used to cost. The typing loop is
 killed about 5 seconds before the reply lands, so no "typing…" lingers
 after the message arrives. Replies take up to about a minute, because
 the poller runs once a minute. Replies can use Telegram formatting
-(bold, code, links) and rich messages (headings, tables, collapsible
-sections); see `docs/rich-messages.md`.
+(bold, code, links) and rich messages (headings, tables, checklists,
+code blocks); a long answer goes out as one rich message up to 32768
+characters instead of being split. See `docs/rich-messages.md`.
 
 ## Quickstart
 

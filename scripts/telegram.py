@@ -429,16 +429,61 @@ def chunk_text(text, limit=MAX_TEXT):
     return out
 
 
+_TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]*-{3,}[\s:|-]*\|?\s*$", re.M)
+_TABLE_HEAD = re.compile(r"^\s*\|.*\|\s*$", re.M)
+_TASK_ITEM = re.compile(r"^\s*[-*] \[[ xX]\] ", re.M)
+_FENCE = re.compile(r"^\s*```", re.M)
+
+
+def has_rich_markup(text):
+    """Whether text carries Markdown that only a rich message renders.
+
+    A GFM table is the case that matters: as plain `sendMessage` text the
+    pipes and the `|---|` rule show up literally, while the rich
+    `markdown` variant parses them into a real table. Check lists and
+    fenced code blocks are the same story.
+    """
+    return bool(_TABLE_HEAD.search(text) and _TABLE_RULE.search(text)
+                or _TASK_ITEM.search(text)
+                or _FENCE.search(text))
+
+
+def _rich_allowed(parse_mode):
+    """Rich markdown is only safe when the text was not written as HTML."""
+    return not parse_mode or str(parse_mode).lower().startswith("markdown")
+
+
 def send_smart(chat_id, text, parse_mode=None, thread_id=None, reply_to_id=None):
-    """Send text as one message, numbered chunks, or a .md document.
+    """Deliver text as one message, a rich message, chunks, or a document.
+
+    The ladder: up to 4000 characters is one plain message, unless the
+    text carries Markdown that needs the rich parser (a GFM table, a
+    check list, a code fence); up to 32768 characters is one rich
+    markdown message, which takes the whole range without fragmenting the
+    answer into `(1/N)` parts; when Telegram refuses the rich send, or
+    the text is longer than that, it falls back to paragraph-aware chunks
+    and finally to a `.md` document. `parse_mode="HTML"` text skips the
+    rich rung: its tags are not Markdown.
 
     `thread_id` keeps every part in the same forum topic; `reply_to_id`
     targets the incoming message and is used on the first part only.
     """
-    if len(text) <= MAX_TEXT:
+    rich_wanted = len(text) > MAX_TEXT or has_rich_markup(text)
+    if not rich_wanted:
         return {"ok": True, "method": "message",
                 "message": send_message(chat_id, text, parse_mode,
                                         thread_id, reply_to_id)}
+    if len(text) <= MAX_DOCUMENT and _rich_allowed(parse_mode):
+        # One rich message beats fragmented chunks, and a rejected rich
+        # send must not fail the turn: fall through to chunking.
+        try:
+            result = send_rich_message(chat_id, {"markdown": text},
+                                       thread_id, reply_to_id)
+            return {"ok": True, "method": "rich_message", "message": result}
+        except Exception as e:  # noqa: BLE001 - ladder step, not the end
+            print(json.dumps({"error": "rich send failed",
+                              "detail": str(e)[:200]}),
+                  file=sys.stderr, flush=True)
     chunks = chunk_text(text)
     if (len(text) <= MAX_DOCUMENT and len(chunks) <= MAX_CHUNKS
             and all(len(c) <= MAX_TEXT for c in chunks)):
