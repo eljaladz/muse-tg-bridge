@@ -346,6 +346,30 @@ class CoalesceTests(StateCase):
         self.assertIn("bubble delete failed", err.getvalue())
 
 
+class DownloadTests(StateCase):
+    def _download(self, file_path="documents/file_123.zip"):
+        with mock.patch.object(telegram, "get_file",
+                               return_value={"file_path": file_path}), \
+                mock.patch.object(telegram, "INCOMING", self.tmp / "incoming"), \
+                mock.patch.object(telegram, "_token", return_value="123:ABC"), \
+                mock.patch.object(telegram.urllib.request, "urlopen") as open_:
+            open_.return_value.__enter__.return_value.read.return_value = b"bytes"
+            result = telegram.download("file-id", 42)
+        return open_.call_args.args[0].full_url, result
+
+    def test_download_url_uses_file_bot_prefix(self):
+        url, _ = self._download()
+        self.assertEqual(
+            url,
+            "https://api.telegram.org/file/bot123:ABC/documents/file_123.zip")
+
+    def test_download_saves_under_update_id(self):
+        _, result = self._download()
+        self.assertTrue(result["local_path"].endswith("42_file_123.zip"))
+        self.assertEqual(result["file_path"], "documents/file_123.zip")
+        self.assertEqual(result["size"], 5)
+
+
 class CommandTests(StateCase):
     def test_commands_are_exact(self):
         self.assertEqual(queue_tool._command_of("/new"), "new")

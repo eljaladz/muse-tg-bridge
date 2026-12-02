@@ -262,7 +262,9 @@ def get_file(file_id):
 def download(file_id, update_id):
     info = get_file(file_id)
     file_path = info["file_path"]
-    url = _bot_url("file", file_path)
+    # File downloads live under /file/bot<token>/<file_path>, unlike the
+    # /bot<token>/<method> used by every API call.
+    url = _bot_url("file/bot", file_path)
     INCOMING.mkdir(parents=True, exist_ok=True)
     local = INCOMING / f"{update_id}_{Path(file_path).name}"
     req = urllib.request.Request(url, headers={"User-Agent": "muse-tg-bridge/0.1"})
