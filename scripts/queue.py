@@ -28,7 +28,6 @@ Commands:
   queue.py mode            current mode and state
 """
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -38,186 +37,36 @@ import tg_api  # noqa: E402
 import telegram  # noqa: E402
 import transcript  # noqa: E402
 from queue_msgs import (  # noqa: E402
-    COMMANDS as _COMMANDS,
+    HELP_TEXT,
+    UNKNOWN_COMMAND_TEXT,
     chat_id_of as _chat_id_of,
-    command_of as _command_of,
-    media_kind as _media_kind,
     message_of as _message_of,
-    msg_date as _msg_date,
-    reply_header as _reply_header,
-    role_is_trusted as _role_is_trusted,
-    sender_id as _sender_id,
-    sender_is_bot as _sender_is_bot,
-    sender_role as _sender_role,
     status_lines as _status_lines,
+    split_command as _split_command,
     unknown_command as _unknown_command,
 )
+from queue_scope import (  # noqa: E402
+    allowed_group_ids as _allowed_group_ids,
+    apply_chat_filter as _apply_chat_filter,
+    load_state as _load_state,
+    owner_chat_id as _owner_chat_id,
+    run as _run,
+    save_state as _save_state,
+    scope as _scope,
+    settings_loader as _settings_loader,
+    trusted_sender_ids as _trusted_sender_ids,
+)
+from queue_tasks import coalesce as _coalesce  # noqa: E402
 
-HERE = Path(__file__).resolve().parent
 MAX_FAILURES = 3
 MAX_REPLIED = 5000
-HISTORY_TURNS = 15
 
-DEFAULT_STATE = {"mode": "serverless", "failures": 0, "offset": 0,
-                 "owner_chat_id": None, "allowed_group_ids": None,
-                 "trusted_sender_ids": None, "replied": [], "flood_until": 0}
-
-# Derived from the registry so help and the Telegram menu cannot drift.
-HELP_TEXT = ("Commands:\n"
-             + "\n".join(f"/{name} - {desc.lower()}" for name, desc in _COMMANDS)
-             + "\nAny other message goes to Muse.")
-
-UNKNOWN_COMMAND_TEXT = ("Unknown command: {token}. Available: "
-                        + ", ".join(f"/{name}" for name, _ in _COMMANDS))
-
-
-def _load_state():
-    state = dict(DEFAULT_STATE)
-    state.update(tg_api.load_poll_state())
-    return state
-
-
-def _save_state(state):
-    return tg_api.update_poll_state(state)
-
-
-
-def _scope(owner_id, allowed_group_ids=()):
-    """Chats the bot may answer: the owner plus the allowed groups."""
-    allowed = set(allowed_group_ids or ())
-    if owner_id is not None:
-        allowed.add(owner_id)
-    return allowed
-
-
-def _apply_chat_filter(rows, owner_id, allowed_group_ids=()):
-    """Keep rows the bot may answer; an unresolved scope keeps nothing."""
-    allowed = _scope(owner_id, allowed_group_ids)
-    kept, skipped = [], []
-    for row in rows:
-        (kept if _chat_id_of(row["body"]) in allowed else skipped).append(row)
-    return kept, skipped
-
-
-def _unwrap(result):
-    """Peel the /run envelopes to the endpoint's return value.
-
-    The management API wraps the run envelope under "result", and the
-    run envelope wraps the endpoint's return value under "result" too,
-    so the payload sits two levels down.
-    """
-    payload = result
-    while isinstance(payload, dict) and isinstance(payload.get("result"), dict):
-        payload = payload["result"]
-    return payload
-
-
-def _run(app_id, args):
-    return _unwrap(tg_api.call(app_id, "POST", "/run", {
-        "module": "endpoints/queue",
-        "sources": tg_api.scan_modules(),
-        "args": args,
-        "ctx": {},
-    }))
-
-
-def _serverless_settings(app_id):
-    """The seeded runtime settings, or None when the lookup fails."""
-    try:
-        payload = _run(app_id, {"op": "settings"})
-    except Exception:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _settings_loader(app_id):
-    """A lazy fetch of the serverless settings payload, called once per run.
-
-    Owner, groups, and trusted senders must come from one snapshot rather
-    than three separate reads, and each read re-uploads the module
-    sources, so one fetch per run is also three round trips cheaper.
-    """
-    box = {}
-
-    def load():
-        if "payload" not in box:
-            box["payload"] = _serverless_settings(app_id)
-        return box["payload"]
-
-    return load
-
-
-def _owner_chat_id(app_id, state, load=None):
-    """Resolve the owner chat once and cache it; never guess."""
-    env = os.environ.get("OWNER_CHAT_ID", "").strip()
-    if env:
-        try:
-            owner = int(env)
-        except ValueError:
-            owner = None
-        if owner is not None:
-            if state.get("owner_chat_id") != owner:
-                state["owner_chat_id"] = owner
-                _save_state(state)
-            return owner
-    cached = state.get("owner_chat_id")
-    if cached is not None:
-        return cached
-    if state.get("mode") == "serverless":
-        payload = (load or (lambda: _serverless_settings(app_id)))()
-        if payload and payload.get("owner_chat_id") is not None:
-            try:
-                owner = int(payload["owner_chat_id"])
-            except (TypeError, ValueError):
-                return None
-            state["owner_chat_id"] = owner
-            _save_state(state)
-            return owner
-    return None
-
-
-def _resolve_ids(app_id, state, state_key, payload_key, load=None):
-    """A numeric id list from serverless settings; None when unknown.
-
-    Re-queried every run, because both lists change while the bot runs
-    (groups auto-enroll, see tgcloud/handlers/my_chat_member.js). A
-    transient settings failure falls back to the last known list, and only
-    with no cached list at all is the value unknown — an unknown scope
-    must not be mistaken for an empty one.
-    """
-    cached = state.get(state_key)
-    known = [int(i) for i in cached] if isinstance(cached, list) else None
-    if state.get("mode") != "serverless":
-        # No settings endpoint on this path (getUpdates talks to Telegram
-        # directly), so the last list cached by a serverless run is the only
-        # value available. Last-known beats unknown here: an unknown chat
-        # scope would skip every group row, and the offset advance at the
-        # end of the batch would drop those rows for good.
-        return known
-    payload = (load or (lambda: _serverless_settings(app_id)))()
-    raw = payload.get(payload_key) if payload else None
-    if raw is not None:
-        try:
-            values = [int(i) for i in raw]
-        except (TypeError, ValueError):
-            values = None
-        if values is not None:
-            state[state_key] = values
-            _save_state(state)
-            return values
-    return known
-
-
-def _allowed_group_ids(app_id, state, load=None):
-    """Group chats the bot answers in; None when the scope is unknown."""
-    return _resolve_ids(app_id, state, "allowed_group_ids",
-                        "allowed_group_ids", load)
-
-
-def _trusted_sender_ids(app_id, state, load=None):
-    """Senders with owner-equivalent authority; None when unknown."""
-    return _resolve_ids(app_id, state, "trusted_sender_ids",
-                        "trusted_sender_ids", load)
+# One usage line per routing command; shown when the command has no
+# remainder to route. Keyed by registry name.
+USAGE_TEXT = {
+    "ask": "Usage: /ask <text>",
+    "image": "Usage: /image <prompt>",
+}
 
 
 def _ack(state, app_id, ids, defer_getupdates=False):
@@ -254,81 +103,6 @@ def _dedup_replied(state, app_id, rows):
     return fresh, dups
 
 
-
-
-def _coalesce(rows, owner_id=None, trusted=None):
-    """Group allowed rows into tasks; rows are already command-free.
-
-    `owner_id` and `trusted` are the resolved values; each task carries
-    the sender's id, whether it is a bot, and the single role that admits
-    it (`queue_msgs.sender_role`), so the runbook never has to guess
-    authority from a bare id. Unresolved values admit nobody.
-    """
-    tasks = []
-    current = None
-    last_msg = None
-    for row in rows:
-        body = row["body"]
-        msg = _message_of(body)
-        chat_id = _chat_id_of(body)
-        if (current is not None and chat_id == current["chat_id"]
-                and _joins(msg, last_msg)):
-            current["update_ids"].append(row["update_id"])
-            current["bodies"].append(body)
-            placeholder = row.get("placeholder_message_id")
-            if current["placeholder_message_id"] is None:
-                current["placeholder_message_id"] = placeholder
-            elif placeholder and placeholder != current["placeholder_message_id"]:
-                # one task answers once; sibling arrival bubbles would
-                # otherwise sit at "Queued" forever
-                _discard_bubble(chat_id, placeholder)
-        else:
-            sender = msg.get("from") or {}
-            sender_id = sender.get("id")
-            role = _sender_role(msg, owner_id, trusted)
-            current = {
-                "chat_id": chat_id,
-                "update_ids": [row["update_id"]],
-                "bodies": [body],
-                "placeholder_message_id": row.get("placeholder_message_id"),
-                "thread_id": msg.get("message_thread_id"),
-                "reply_to_id": msg.get("message_id"),
-                "reply_header": _reply_header(msg),
-                "sender_id": sender_id if sender_id is not None else None,
-                "sender_is_bot": _sender_is_bot(msg),
-                "sender_role": role,
-                "sender_trusted": _role_is_trusted(role),
-                # read before the new turns are recorded: the context as it
-                # stood when the update arrived, for this topic alone
-                "history": transcript.get_history(
-                    chat_id, HISTORY_TURNS, msg.get("message_thread_id")),
-            }
-            tasks.append(current)
-        last_msg = msg
-    return tasks
-
-
-def _joins(msg, last_msg):
-    """Whether msg continues the open task whose last row was last_msg.
-
-    A forum topic is a separate conversation: rows from different topics
-    never share a task, or the reply would land in the wrong one.
-    """
-    # One task is one sender: trust and `reply_header` come from the
-    # opening body, so mixing senders would mislabel both. A forum topic
-    # is likewise its own conversation; rows from different topics never
-    # share a task, or the reply would land in the wrong one.
-    if (msg.get("message_thread_id") != last_msg.get("message_thread_id")
-            or _sender_id(msg) != _sender_id(last_msg)):
-        return False
-    group = msg.get("media_group_id")
-    if group is not None and group == last_msg.get("media_group_id"):
-        return True
-    return bool(last_msg.get("text") and _media_kind(msg)
-                and not msg.get("caption")
-                and 0 <= _msg_date(msg) - _msg_date(last_msg) <= 30)
-
-
 def _status_text(state, app_id, chat_id, thread_id=None):
     """Queue health for `/status`.
 
@@ -360,18 +134,6 @@ def _status_text(state, app_id, chat_id, thread_id=None):
                          flood_line, entries)
 
 
-def _discard_bubble(chat_id, message_id):
-    """Best-effort delete of an extra arrival bubble for a coalesced task."""
-    if not message_id:
-        return
-    try:
-        telegram.delete_message(chat_id, message_id)
-    except Exception as e:  # noqa: BLE001 - cleanup is best-effort
-        print(json.dumps({"error": "bubble delete failed",
-                          "message_id": message_id, "detail": str(e)[:200]}),
-              file=sys.stderr)
-
-
 def _reply_in_bubble(row, chat_id, text, thread_id=None):
     """Answer a command in its arrival bubble; send fresh if that fails."""
     message_id = row.get("placeholder_message_id")
@@ -395,13 +157,32 @@ def _run_command(state, app_id, chat_id, cmd, row, thread_id=None):
         _reply_in_bubble(row, chat_id, HELP_TEXT, thread_id)
 
 
+def _route(row, chat_id, name, rest):
+    """Hand a `/ask` or `/image` remainder to the agent as a task.
+
+    The command is a routing prefix, not a feature: the body is rewritten
+    to the remainder and kept in the task list like any other message, so
+    the answer path is identical. It is marked standalone so an `/image`
+    intent can never merge with a neighbouring message, and acked only
+    when the task is.
+    """
+    msg = row["body"].get("message") or {}
+    msg["text"] = rest
+    row["_standalone"] = True
+    if name == "image":
+        row["intent"] = "image"
+    return row
+
+
 def _handle_commands(state, app_id, rows, allowed_chats):
     """Run slash commands; return (remaining rows, acked command count).
 
     A single-token command that is not in the registry gets one plain
     reply and is acked too, so a typo costs no model turn and cannot be
-    mistaken for a prompt. Multi-token slash text is left alone: it is a
-    message, not a command.
+    mistaken for a prompt. `/ask` and `/image` with a remainder are not
+    answered here — they become ordinary tasks for the agent. Multi-token
+    slash text for any other command is left alone: it is a message, not
+    a command.
     """
     remaining, handled = [], 0
     for row in rows:
@@ -410,10 +191,17 @@ def _handle_commands(state, app_id, rows, allowed_chats):
         msg = _message_of(body)
         text = msg.get("text")
         thread_id = msg.get("message_thread_id")
+        cmd = unknown = None
         if chat_id in allowed_chats:
-            cmd, unknown = _command_of(text), _unknown_command(text)
+            split = _split_command(text)
+            cmd, rest = split if split else (None, "")
+            if cmd is None:
+                unknown = _unknown_command(text)
         else:
-            cmd, unknown = None, None
+            rest = ""
+        if cmd in ("ask", "image") and rest:
+            remaining.append(_route(row, chat_id, cmd, rest))
+            continue
         if cmd is None and unknown is None:
             remaining.append(row)
             continue
@@ -422,6 +210,8 @@ def _handle_commands(state, app_id, rows, allowed_chats):
                 _reply_in_bubble(row, chat_id,
                                  UNKNOWN_COMMAND_TEXT.format(token=unknown),
                                  thread_id)
+            elif rest == "" and cmd in USAGE_TEXT:
+                _reply_in_bubble(row, chat_id, USAGE_TEXT[cmd], thread_id)
             else:
                 _run_command(state, app_id, chat_id, cmd, row, thread_id)
             _ack(state, app_id, [row["update_id"]],

@@ -16,6 +16,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+import queue_scope  # noqa: E402
 
 import transcript  # noqa: E402
 
@@ -56,9 +57,9 @@ class Case(unittest.TestCase):
 class ResolveTests(Case):
     def test_trusted_ids_cache_from_settings(self):
         state = {"mode": "serverless"}
-        with mock.patch.object(queue_tool, "_serverless_settings",
+        with mock.patch.object(queue_scope, "serverless_settings",
                                return_value={"trusted_sender_ids": [BOT_PEER]}), \
-                mock.patch.object(queue_tool, "_save_state") as save:
+                mock.patch.object(queue_scope, "save_state") as save:
             self.assertEqual(
                 queue_tool._trusted_sender_ids("app1", state), [BOT_PEER])
         self.assertEqual(state["trusted_sender_ids"], [BOT_PEER])
@@ -66,32 +67,32 @@ class ResolveTests(Case):
 
     def test_trusted_ids_requery_each_run(self):
         state = {"mode": "serverless", "trusted_sender_ids": [BOT_PEER]}
-        with mock.patch.object(queue_tool, "_serverless_settings",
+        with mock.patch.object(queue_scope, "serverless_settings",
                                return_value={"trusted_sender_ids": [BOT_PEER, 902]}), \
-                mock.patch.object(queue_tool, "_save_state"):
+                mock.patch.object(queue_scope, "save_state"):
             self.assertEqual(
                 queue_tool._trusted_sender_ids("app1", state), [BOT_PEER, 902])
 
     def test_malformed_ids_report_unknown(self):
         state = {"mode": "serverless", "trusted_sender_ids": [BOT_PEER]}
-        with mock.patch.object(queue_tool, "_serverless_settings",
+        with mock.patch.object(queue_scope, "serverless_settings",
                                return_value={"trusted_sender_ids": ["not-a-number"]}), \
-                mock.patch.object(queue_tool, "_save_state"):
+                mock.patch.object(queue_scope, "save_state"):
             self.assertEqual(
                 queue_tool._trusted_sender_ids("app1", state), [BOT_PEER])
 
     def test_unreachable_settings_fall_back_to_cache(self):
         state = {"mode": "serverless", "trusted_sender_ids": [BOT_PEER]}
-        with mock.patch.object(queue_tool, "_serverless_settings",
+        with mock.patch.object(queue_scope, "serverless_settings",
                                return_value=None), \
-                mock.patch.object(queue_tool, "_save_state"):
+                mock.patch.object(queue_scope, "save_state"):
             self.assertEqual(
                 queue_tool._trusted_sender_ids("app1", state), [BOT_PEER])
 
     def test_no_cache_and_unreachable_settings_is_unknown(self):
-        with mock.patch.object(queue_tool, "_serverless_settings",
+        with mock.patch.object(queue_scope, "serverless_settings",
                                return_value=None), \
-                mock.patch.object(queue_tool, "_save_state"):
+                mock.patch.object(queue_scope, "save_state"):
             self.assertIsNone(
                 queue_tool._trusted_sender_ids("app1", {"mode": "serverless"}))
 
@@ -188,7 +189,7 @@ class ReadPathTests(Case):
                                   return_value=[-1001]), \
                 mock.patch.object(queue_tool, "_trusted_sender_ids",
                                   return_value=list(trusted)), \
-                mock.patch.object(queue_tool, "_save_state"):
+                mock.patch.object(queue_scope, "save_state"):
             return queue_tool._serverless_read(state, "app1")["rows"][0]
 
     def test_serverless_read_marks_a_listed_bot(self):

@@ -21,6 +21,11 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
+import queue_scope  # noqa: E402
+import queue_tasks  # noqa: E402
+import tg_client  # noqa: E402
+import tg_media  # noqa: E402
+import tg_outbound  # noqa: E402
 
 import telegram  # noqa: E402
 import queue_msgs  # noqa: E402
@@ -174,18 +179,28 @@ class QueueRetryTests(unittest.TestCase):
 
 class UnknownCommandTests(unittest.TestCase):
     def test_unknown_tokens_are_returned(self):
-        for text in ("/statsu", "/repo-status", "/ask"):
+        for text in ("/statsu", "/repo-status", "/updat"):
             self.assertEqual(unknown_command(text), text)
 
     def test_registered_and_multitoken_are_not_unknown(self):
-        for text in ("/status", "/status@bridge_bot", "/ask@bridge_bot do X",
-                     "hello", "/new"):
+        for text in ("/status", "/status@bridge_bot", "/ask", "/image",
+                     "/ask@bridge_bot do X", "hello", "/new"):
             self.assertIsNone(unknown_command(text), text)
+
+    def test_the_registry_is_six_commands(self):
+        self.assertEqual(list(COMMAND_NAMES),
+                         ["new", "reset", "status", "help", "ask", "image"])
+        self.assertNotIn("update", COMMAND_NAMES)
 
     def test_help_text_lists_exactly_the_registry(self):
         listed = [line.split(" - ")[0].lstrip("/")
                   for line in queue_tool.HELP_TEXT.splitlines()
                   if line.startswith("/")]
+        self.assertEqual(listed, list(COMMAND_NAMES))
+
+    def test_unknown_text_lists_exactly_the_registry(self):
+        rendered = queue_tool.UNKNOWN_COMMAND_TEXT.format(token="/x")
+        listed = [t.lstrip("/") for t in rendered.split("Available: ")[1].split(", ")]
         self.assertEqual(listed, list(COMMAND_NAMES))
 
     def test_registry_descriptions_fit_telegram(self):
@@ -223,24 +238,138 @@ class UnknownCommandReplyTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual(
             sent[0][1],
-            "Unknown command: /statsu. Available: /new, /reset, /status, /help")
+            "Unknown command: /statsu. Available: /new, /reset, /status, "
+            "/help, /ask, /image")
 
     def test_unknown_command_yields_zero_tasks(self):
         row = self._row("/repo-status")
         remaining, handled, _, _ = self._handle(row)
         self.assertEqual(queue_tool._coalesce(remaining), [])
+        self.assertEqual(handled, 1)
 
     def test_reply_edits_the_arrival_bubble_when_present(self):
-        remaining, _, sent, _ = self._handle(self._row("/ask", placeholder=99))
+        remaining, _, sent, _ = self._handle(self._row("/statsu", placeholder=99))
         self.assertEqual(remaining, [])
-        self.assertTrue(sent[0][1].startswith("Unknown command: /ask."))
+        self.assertTrue(sent[0][1].startswith("Unknown command: /statsu."))
 
-    def test_plain_prompt_is_left_for_the_agent(self):
-        remaining, handled, sent, acked = self._handle(self._row("/ask@bot do X"))
+    def test_multi_token_unregistered_text_is_a_prompt(self):
+        remaining, handled, sent, acked = self._handle(self._row("/foo bar"))
         self.assertEqual([r["update_id"] for r in remaining], [5])
         self.assertEqual(handled, 0)
         self.assertEqual(sent, [])
         self.assertEqual(acked, [])
+
+    def test_registered_command_with_remainder_is_still_a_prompt(self):
+        # `/status extra` behaved as ordinary text before the routing
+        # commands existed and must keep doing so.
+        remaining, handled, sent, acked = self._handle(self._row("/status extra"))
+        self.assertEqual([r["update_id"] for r in remaining], [5])
+        self.assertEqual(handled, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(acked, [])
+
+
+class RoutingCommandTests(unittest.TestCase):
+    """`/ask` and `/image` route a remainder to the agent, in code."""
+
+    def _row(self, text):
+        return {"update_id": 5,
+                "body": {"update_id": 5, "message": {
+                    "message_id": 5, "date": 1, "text": text,
+                    "chat": {"id": 7}, "from": {"id": 7}}},
+                "placeholder_message_id": None}
+
+    def _handle(self, text):
+        row = self._row(text)
+        sent, acked = [], []
+        with mock.patch.object(queue_tool, "_ack",
+                               side_effect=lambda s, a, ids, **kw: acked.extend(ids)), \
+                mock.patch.object(telegram, "send_message",
+                                  side_effect=lambda chat, t, **kw: sent.append(t)), \
+                mock.patch.object(telegram, "edit_message_text",
+                                  side_effect=lambda chat, mid, t: sent.append(t)):
+            remaining, handled = queue_tool._handle_commands(
+                {"mode": "serverless"}, "app1", [row], {7})
+        return remaining, handled, sent, acked
+
+    def _tasks(self, remaining):
+        return queue_tool._coalesce(remaining, None, None)
+
+    def test_ask_routes_the_remainder_to_one_task(self):
+        remaining, handled, sent, acked = self._handle("/ask hello world")
+        tasks = self._tasks(remaining)
+        self.assertEqual(handled, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(acked, [])
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(
+            tasks[0]["bodies"][0]["message"]["text"], "hello world")
+        self.assertIsNone(tasks[0]["intent"])
+
+    def test_ask_without_a_remainder_is_answered_in_code(self):
+        remaining, handled, sent, acked = self._handle("/ask")
+        self.assertEqual(remaining, [])
+        self.assertEqual(handled, 1)
+        self.assertEqual(acked, [5])
+        self.assertEqual(sent, ["Usage: /ask <text>"])
+
+    def test_image_routes_with_the_intent_flag(self):
+        remaining, handled, sent, acked = self._handle("/image a neon cube")
+        tasks = self._tasks(remaining)
+        self.assertEqual(handled, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(acked, [])
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(
+            tasks[0]["bodies"][0]["message"]["text"], "a neon cube")
+        self.assertEqual(tasks[0]["intent"], "image")
+
+    def test_image_without_a_remainder_is_answered_in_code(self):
+        remaining, handled, sent, acked = self._handle("/image")
+        self.assertEqual(remaining, [])
+        self.assertEqual(handled, 1)
+        self.assertEqual(acked, [5])
+        self.assertEqual(sent, ["Usage: /image <prompt>"])
+
+    def test_mention_suffix_is_stripped_before_routing(self):
+        remaining, handled, _, _ = self._handle("/ask@bridge_bot do X")
+        tasks = self._tasks(remaining)
+        self.assertEqual(handled, 0)
+        self.assertEqual(
+            tasks[0]["bodies"][0]["message"]["text"], "do X")
+
+    def test_routed_task_does_not_merge_with_a_neighbour(self):
+        remaining, _, _, _ = self._handle("/ask one")
+        remaining.append(self._row("plain follow-up"))
+        tasks = self._tasks(remaining)
+        self.assertEqual(len(tasks), 2)
+
+
+class ImportSurfaceTests(unittest.TestCase):
+    """A future move must not silently break importers of the facade."""
+
+    PUBLIC = ("send_message", "send_smart", "send_file", "send_rich_message",
+              "send_chat_action", "typing_loop", "edit_message_text",
+              "delete_message", "download", "get_file", "get_updates", "api",
+              "set_my_commands", "get_my_commands", "delete_my_commands",
+              "chunk_text", "has_rich_markup", "INCOMING", "OUTGOING",
+              "MAX_TEXT", "MAX_DOCUMENT", "MAX_CHUNKS", "MAX_CAPTION",
+              "_bot_url", "_token", "_flood_remaining", "_check",
+              "_note_flood", "_retry_after", "_surrogate")
+
+    def test_telegram_facade_still_exports_every_public_name(self):
+        missing = [n for n in self.PUBLIC if not hasattr(telegram, n)]
+        self.assertEqual(missing, [])
+
+    def test_the_split_modules_are_importable(self):
+        for mod in (tg_client, tg_media, tg_outbound, queue_scope, queue_tasks,
+                    queue_msgs):
+            self.assertTrue(mod.__name__)
+
+    def test_poller_public_entry_points_resolve(self):
+        for name in ("cmd_read", "cmd_ack", "cmd_release", "cmd_count",
+                     "_handle_commands", "_serverless_read"):
+            self.assertTrue(callable(getattr(queue_tool, name)), name)
 
 
 class StatusTests(unittest.TestCase):

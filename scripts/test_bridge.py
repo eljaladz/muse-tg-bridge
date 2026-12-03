@@ -23,9 +23,15 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
+import queue_scope  # noqa: E402
 
 import tg_api  # noqa: E402
+import tg_client  # noqa: E402
+import tg_media  # noqa: E402
+import tg_outbound  # noqa: E402
 import telegram  # noqa: E402
+import queue_tasks  # noqa: E402
+import queue_msgs  # noqa: E402
 import transcript  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("queue_tool", SCRIPTS / "queue.py")
@@ -157,7 +163,7 @@ class StateCase(unittest.TestCase):
         self.patches = [
             mock.patch.object(tg_api, "POLL_STATE_PATH", self.state),
             mock.patch.object(transcript, "TRANSCRIPT_DIR", self.tmp / "transcripts"),
-            mock.patch.object(telegram, "OUTGOING", self.tmp / "outgoing"),
+            mock.patch.object(tg_outbound, "OUTGOING", self.tmp / "outgoing"),
         ]
         for p in self.patches:
             p.start()
@@ -207,7 +213,7 @@ class OwnerTests(StateCase):
     def test_settings_owner_is_used_without_environment(self):
         state = {"mode": "serverless"}
         with mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch.object(queue_tool, "_serverless_settings",
+                mock.patch.object(queue_scope, "serverless_settings",
                                    return_value={"owner_chat_id": 7}):
             self.assertEqual(queue_tool._owner_chat_id("app1", state), 7)
         self.assertEqual(state["owner_chat_id"], 7)
@@ -345,7 +351,7 @@ class CoalesceTests(StateCase):
         with mock.patch.object(telegram, "delete_message",
                                side_effect=RuntimeError("nope")), \
                 contextlib.redirect_stderr(err):
-            queue_tool._discard_bubble(7, 222)
+            queue_tasks.discard_bubble(7, 222)
         self.assertIn("bubble delete failed", err.getvalue())
 
 
@@ -353,12 +359,12 @@ class CoalesceTests(StateCase):
 
 class CommandTests(StateCase):
     def test_commands_are_exact(self):
-        self.assertEqual(queue_tool._command_of("/new"), "new")
-        self.assertEqual(queue_tool._command_of("/reset@bridge_bot"), "reset")
-        self.assertEqual(queue_tool._command_of("/status"), "status")
-        self.assertEqual(queue_tool._command_of("/help"), "help")
-        self.assertIsNone(queue_tool._command_of("/new now"))
-        self.assertIsNone(queue_tool._command_of("hello"))
+        self.assertEqual(queue_msgs.command_of("/new"), "new")
+        self.assertEqual(queue_msgs.command_of("/reset@bridge_bot"), "reset")
+        self.assertEqual(queue_msgs.command_of("/status"), "status")
+        self.assertEqual(queue_msgs.command_of("/help"), "help")
+        self.assertIsNone(queue_msgs.command_of("/new now"))
+        self.assertIsNone(queue_msgs.command_of("hello"))
 
     def test_new_clears_transcript_and_acks(self):
         transcript.append_turn(7, "user", "old context")
@@ -418,9 +424,9 @@ class CommandTests(StateCase):
                "🔍 Searching Telegram Bot API file URL\n"
                "✉️ Delivering response")
         with mock.patch.object(
-                telegram, "api",
+                tg_outbound, "api",
                 return_value={"ok": True, "result": {"message_id": 555}}) as api:
-            telegram.edit_message_text(7, 555, log)
+            tg_outbound.edit_message_text(7, 555, log)
         self.assertEqual(api.call_args.args[0], "editMessageText")
         payload = api.call_args.args[1]
         self.assertEqual(payload["message_id"], 555)
@@ -434,33 +440,33 @@ class CommandTests(StateCase):
 
 class FloodTests(StateCase):
     def test_retry_after_parsing(self):
-        self.assertEqual(telegram._retry_after('{"parameters":{"retry_after":12}}'), 12.0)
-        self.assertEqual(telegram._retry_after("not json"), 30.0)
-        self.assertEqual(telegram._retry_after("{}"), 30.0)
+        self.assertEqual(tg_client._retry_after('{"parameters":{"retry_after":12}}'), 12.0)
+        self.assertEqual(tg_client._retry_after("not json"), 30.0)
+        self.assertEqual(tg_client._retry_after("{}"), 30.0)
 
     def test_cooldown_persists_and_is_read_back(self):
         tg_api.record_flood(30)
         saved = json.loads(self.state.read_text())
         self.assertGreater(saved["flood_until"], time.time() + 25)
         self.assertTrue(tg_api.check_flood_cooldown()["cooling"])
-        self.assertGreater(telegram._flood_remaining(), 0)
+        self.assertGreater(tg_client._flood_remaining(), 0)
 
     def test_outbound_call_refused_during_cooldown(self):
         tg_api.record_flood(30)
-        with mock.patch.object(telegram, "_bot_url", return_value="https://x"), \
+        with mock.patch.object(tg_client, "_bot_url", return_value="https://x"), \
                 mock.patch.object(telegram.urllib.request, "urlopen") as open_:
             with self.assertRaises(RuntimeError):
-                telegram.api("sendMessage", {"chat_id": 7, "text": "x"})
+                tg_client.api("sendMessage", {"chat_id": 7, "text": "x"})
         open_.assert_not_called()
 
     def test_http_429_records_retry_after(self):
         err = urllib.error.HTTPError(
             "https://x", 429, "Too Many Requests", {},
             io.BytesIO(b'{"parameters":{"retry_after":7}}'))
-        with mock.patch.object(telegram, "_bot_url", return_value="https://x"), \
+        with mock.patch.object(tg_client, "_bot_url", return_value="https://x"), \
                 mock.patch.object(telegram.urllib.request, "urlopen", side_effect=err):
             with self.assertRaises(RuntimeError):
-                telegram.api("sendMessage", {"chat_id": 7, "text": "x"})
+                tg_client.api("sendMessage", {"chat_id": 7, "text": "x"})
         saved = json.loads(self.state.read_text())
         self.assertAlmostEqual(saved["flood_until"], time.time() + 7, delta=3)
 
@@ -468,21 +474,21 @@ class FloodTests(StateCase):
         tg_api.record_flood(30)
         path = self.tmp / "f.txt"
         path.write_text("x")
-        with mock.patch.object(telegram, "_bot_url", return_value="https://x"), \
+        with mock.patch.object(tg_media, "_bot_url", return_value="https://x"), \
                 mock.patch.object(telegram.urllib.request, "urlopen") as open_:
             with self.assertRaises(RuntimeError):
-                telegram.send_file(7, "document", str(path))
+                tg_media.send_file(7, "document", str(path))
         open_.assert_not_called()
 
 
 class TypingTests(StateCase):
     def test_typing_loop_stops_at_ttl(self):
         pulses = []
-        with mock.patch.object(telegram, "send_chat_action",
+        with mock.patch.object(tg_outbound, "send_chat_action",
                                side_effect=lambda chat, **kw: pulses.append(chat)), \
                 contextlib.redirect_stdout(io.StringIO()):
             started = time.monotonic()
-            result = telegram.typing_loop(7, interval=0.01, max_duration=0.08,
+            result = tg_outbound.typing_loop(7, interval=0.01, max_duration=0.08,
                                           thread_id=99)
             elapsed = time.monotonic() - started
         self.assertTrue(result["ok"])

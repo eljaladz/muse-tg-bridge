@@ -65,6 +65,7 @@ python3 scripts/queue.py read
     "sender_is_bot": false,
     "sender_role": "owner",
     "sender_trusted": true,
+    "intent": null,
     "history": [{"role": "user", "text": "..."}]}
    ```
 
@@ -106,16 +107,31 @@ python3 scripts/queue.py read
    they cost no model tokens. `/new` and `/reset` clear the transcript
    for that chat or topic and reply `Session reset. Context cleared.`;
    `/status` replies with `mode:`, `queue:`, `abandoned:`, `oldest_age:`,
-   `flood:`, and `transcript:` lines; `/help` lists the commands. A
-   single-token slash command that is not one of those — a typo like
+   `flood:`, and `transcript:` lines; `/help` lists the commands.
+
+   `/ask <text>` and `/image <prompt>` are routing prefixes, not separate
+   features: `read` strips the command (and any `@bot_username` suffix)
+   and hands the remainder to you as an ordinary task — the answer path
+   is the same as a plain message. An `/image` task carries
+   `"intent": "image"` (see the task fields above); treat it as an
+   image-generation request and answer normally. With no remainder they
+   reply `Usage: /ask <text>` or `Usage: /image <prompt>`, are acked,
+   and produce no task.
+
+   A single-token slash command that is not in the registry — a typo like
    `/statsu`, or `/repo-status` — gets one reply naming it and the
    available commands, and is acked the same way, so it never reaches
-   the model either. Multi-token slash text is a prompt, not a command:
-   `/ask@bot do X` is left for you. Every such reply edits the command's
-   arrival bubble, so no "Queued" bubble is left behind, and all of them
-   are counted in `handled`: `handled` is work already done, not work to
-   do. Updates from any chat other than the owner or an allowed group
-   are counted in `skipped`.
+   the model either. Multi-token slash text for any other command is a
+   prompt, not a command: `/status extra` and `/foo bar` are left for
+   you. Every such reply edits the command's arrival bubble, so no
+   "Queued" bubble is left behind, and all of them are counted in
+   `handled`: `handled` is work already done, not work to do. Updates
+   from any chat other than the owner or an allowed group are counted in
+   `skipped`.
+
+   `/update` is deliberately not a command, and neither is anything else
+   that mutates the peer's checkout: those stay prompts so a stray
+   mention cannot invoke them from the menu.
 
 3. If `ok` is false, do nothing and stay silent. The failure counter
    in `state/poll-state.json` handles the switch to `getUpdates` after

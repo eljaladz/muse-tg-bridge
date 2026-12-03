@@ -63,12 +63,14 @@ module `handlers/message`.
   as a scheduled agent task (see `docs/cron-task.md`);
   `queue_msgs.py` holds the pure readers over a raw update (chat id,
   sender, date, command) and the `COMMANDS` registry — the single source
-  of truth for `/new`, `/reset`, `/status`, `/help` dispatch, the help
-  text, and the Telegram menu (`scripts/commands.py sync`).
+  of truth for `/new`, `/reset`, `/status`, `/help` dispatch, the
+  routing prefixes `/ask` and `/image`, the help text, and the Telegram
+  menu (`scripts/commands.py sync`).
   `queue.py read` claims pending rows through `tgcloud run`
   (`endpoints/queue`) for a 300 s lease and
   returns coalesced tasks plus that conversation's transcript; `/new`,
-  `/reset`, `/status`, `/help` are handled there, and a single-token
+  `/reset`, `/status`, `/help` are handled there, `/ask` and `/image`
+  strip their remainder into an ordinary task, and a single-token
   slash command that is not in the registry is answered and acked too,
   before the model ever sees any of them. `release` is bounded: at
   `attempts >= QUEUE_MAX_ATTEMPTS` (3) the row becomes `abandoned` and is
